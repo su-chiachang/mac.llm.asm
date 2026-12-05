@@ -9,6 +9,7 @@
 //                  scale (f32 bits), pad, kernel (0 attn_part, 1 attn_prefill), pad; q [B][nkv*group*hd], K, V [nkv][ctx][hd]
 //                  -> stdout out [B][nkv*group*hd] (attn_part + attn_merge)
 //   mode 3 matmul: a = M, b = K, c = B; B x K f32 x; M Q8_0 rows -> stdout B x M f32
+//   mode 4 argmax: a = n; n f32 -> stdout u32 GPU argmax_f32, u32 CPU _argmax_f32
 // exit 1 if Metal init / the command buffer fails.
 // ============================================================================
 
@@ -91,6 +92,8 @@ _main:
     b.eq    Lattn
     cmp     x19, #3
     b.eq    Lmatmul
+    cmp     x19, #4
+    b.eq    Largmax
     cbnz    x19, Lmatvec
 
     // ---- smoke ----
@@ -381,6 +384,48 @@ Lmatmul:
     lsl     x2, x2, #2
     mov     x3, #1
     bl      Lio_all
+    b       Lok
+
+Largmax:
+    // x20 = n; one region: x | out (u32 GPU, u32 CPU)
+    lsl     x25, x20, #2
+    add     x0, x25, #64
+    bl      Lalloc
+    mov     x23, x0
+    mov     x0, #0
+    mov     x1, x23
+    mov     x2, x25
+    mov     x3, #0
+    bl      Lio_all
+    add     x26, x23, x25
+    add     x26, x26, #63
+    and     x26, x26, #~63
+    bl      _gpu_begin
+    mov     x0, x23
+    mov     x1, #0
+    bl      _gpu_arg
+    mov     x0, x20
+    mov     x1, #1
+    bl      _gpu_u32
+    mov     x0, x26
+    mov     x1, #2
+    bl      _gpu_arg
+    mov     x0, #GP_ARGMAX
+    mov     x1, #1
+    mov     x2, #1024
+    bl      _gpu_groups
+    bl      _gpu_end
+    cbnz    x0, Lfail
+    mov     x0, x23
+    mov     x1, x20
+    bl      _argmax_f32
+    str     w0, [x26, #4]
+    mov     x0, #1
+    mov     x1, x26
+    mov     x2, #8
+    mov     x3, #1
+    bl      Lio_all
+    b       Lok
 Lok:
     mov     w0, #0
     b       Lret

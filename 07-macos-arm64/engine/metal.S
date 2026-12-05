@@ -15,6 +15,11 @@
 //   _gpu_threads(pipe, nthreads, tg)  dispatchThreads (1-D, non-uniform tail)
 //   _gpu_groups3(pipe, gx, gy, gz, tg) dispatchThreadgroups {gx, gy, gz} x {tg, 1, 1}
 //   _gpu_end() -> 0 | -1 command buffer error | -2 pointer outside every region
+//                                     (= _gpu_wait(_gpu_submit()))
+//   _gpu_submit() -> cb               end encoding, commit, retain the command
+//                                     buffer, pop the autorelease pool: the next
+//                                     _gpu_begin can encode while it runs
+//   _gpu_wait(cb) -> 0 | -1 | -2      wait, check, add its GPU time, release
 //   _gpu_busy_ms() -> d0 = GPU execution time (GPUEndTime - GPUStartTime summed
 //                    over command buffers) since the last call, in ms; resets it
 //
@@ -365,6 +370,14 @@ Ldispatch3:
     ret
 
 FUNC(gpu_end)
+    stp     x29, x30, [sp, #-16]!
+    mov     x29, sp
+    bl      _gpu_submit
+    bl      _gpu_wait
+    ldp     x29, x30, [sp], #16
+    ret
+
+FUNC(gpu_submit)
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
@@ -374,24 +387,40 @@ FUNC(gpu_end)
     ldr     x0, [x19, #G_CMD]
     MSG     S_COMMIT
     ldr     x0, [x19, #G_CMD]
+    bl      _objc_retain
+    mov     x20, x0
+    ldr     x0, [x19, #G_POOL]
+    bl      _objc_autoreleasePoolPop
+    mov     x0, x20
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+FUNC(gpu_wait)
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    mov     x21, x0                     // cb
+    ADDR    x19, g_gpu
     MSG     S_WAIT
-    ldr     x0, [x19, #G_CMD]
+    mov     x0, x21
     MSG     S_STATUS
     mov     x20, #0
     cmp     x0, #4                      // MTLCommandBufferStatusCompleted
     b.eq    1f
     ERRSTR  s_cmdfail
-    ldr     x0, [x19, #G_CMD]
+    mov     x0, x21
     MSG     S_ERROR
     bl      Lprint_nserr
     mov     x20, #-1
     b       11f
-1:  ldr     x0, [x19, #G_CMD]           // busy time of this command buffer
+1:  mov     x0, x21                     // busy time of this command buffer
     MSG     S_GPUEND
-    str     d0, [sp, #-16]!
-    ldr     x0, [x19, #G_CMD]
+    fmov    x22, d0
+    mov     x0, x21
     MSG     S_GPUSTART
-    ldr     d1, [sp], #16
+    fmov    d1, x22
     fsub    d1, d1, d0
     ldr     d0, [x19, #G_BUSY]
     fadd    d0, d0, d1
@@ -401,11 +430,12 @@ FUNC(gpu_end)
     ERRSTR  s_badptr
     str     xzr, [x19, #G_BAD]
     mov     x20, #-2
-2:  ldr     x0, [x19, #G_POOL]
-    bl      _objc_autoreleasePoolPop
+2:  mov     x0, x21
+    bl      _objc_release
     mov     x0, x20
+    ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #32
+    ldp     x29, x30, [sp], #48
     ret
 
 FUNC(gpu_busy_ms)
@@ -471,6 +501,7 @@ k_mvadd:  .asciz "matvec_q8_add"
 k_mvqkv:  .asciz "matvec_q8_qkv"
 k_mvglu:  .asciz "matvec_q8_glu"
 k_qkhead: .asciz "qk_head"
+k_argmax: .asciz "argmax_f32"
 
     .section __TEXT,__const
 Lmsl:
@@ -485,7 +516,7 @@ Lsel_names:
 Lpipe_names:                            // order = GP_* in engine/gpu.h
     .quad k_smoke, k_matvec, k_embed, k_rms, k_attn, k_add, k_silu, k_amerge
     .quad k_matmul, k_embedb, k_ropeb, k_kvb, k_attnpf, k_attnpf64
-    .quad k_mvadd, k_mvqkv, k_mvglu, k_qkhead
+    .quad k_mvadd, k_mvqkv, k_mvglu, k_qkhead, k_argmax
 
     .zerofill __DATA,__bss,g_sels,(NSEL*8),3
     .zerofill __DATA,__bss,g_gpu,G_SIZE,6

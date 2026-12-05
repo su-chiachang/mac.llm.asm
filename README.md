@@ -90,6 +90,17 @@ All numbers below were measured on a single **NVIDIA RTX 3090 (24 GB GDDR6X)** w
 | **Linux Static ELF** | `Qwen3.5-35B-A3B` | `Q4_K_M` | **65,536** (FP16 KV) | **5,609.5 tok/s** (`pp512`) | **224.55 tok/s** (`tg64`) | **`+46.3%`** decode / **`+9.8%`** prefill |
 | **Linux Static ELF** | `Qwen3.5-0.8B` | `Q8_0` | 8,192+ | **28,935.6 tok/s** (`pp512`) | **696.83 tok/s** (`tg64`) | **`+66.8%`** decode |
 
+### Apple Silicon: `07-macos-arm64` Metal Port (M1 Pro, 16-core GPU)
+
+Native Mach-O in AArch64 assembly, driving Metal through `objc_msgSend`. All GPU math is FP32 (`Q8_0` weights × FP32 activations, FP32 KV cache), and generated tokens match the CPU `--exact` path. See [`07-macos-arm64/PLAN.md`](07-macos-arm64/PLAN.md).
+
+| Mode | Model | Quant | Context | Prefill | Decode | Notes |
+|---|---|---|---:|---:|---:|---|
+| **macOS `--gpu` (Metal)** | `Qwen3-0.6B` | `Q8_0` | 4,096 (FP32 KV) | **~1,520 tok/s** (`pp504`) | **133 tok/s** (after the 504-token prompt; EOS after 37 tokens) | warm run; the first run after a build pays ~110 ms to page in the weights |
+| **macOS `--gpu` (Metal)** | `Qwen3-0.6B` | `Q8_0` | 4,096 (FP32 KV) | **~1,575 tok/s** (`pp1616`) | **187 tok/s** (short prompt, 50 tokens) | |
+
+Decode reads ~0.64 GB of weights per token: 187 tok/s ≈ 120 GB/s, about 60% of the M1 Pro's 200 GB/s (the RTX 3090 row above at 711 tok/s ≈ 455 GB/s, about 49% of 936 GB/s). No `llama.cpp` comparison has been measured on this machine.
+
 ---
 
 ## Boot-to-GPU-to-App Architecture
@@ -177,7 +188,7 @@ make all               # Builds Phase 1 (asm-llm, test_math), Phase 2 (asm-llm-o
 
 ## What Else Is in This Repo
 
-Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-level AI systems across bare metal, Ring `-1` hypervisors, Linux `6.12` eBPF, and pure x86-64 assembly:
+Beyond the flagship bare-metal GPU OS, `llm.asm` spans eight zero-bloat low-level AI systems across bare metal, Ring `-1` hypervisors, Linux `6.12` eBPF, and pure x86-64 assembly:
 
 | Module | What It Is | Stack & Size | Verified Highlights |
 |---|---|---:|---|
@@ -188,6 +199,7 @@ Beyond the flagship bare-metal GPU OS, `llm.asm` spans seven zero-bloat low-leve
 | [`04-ring1-kernel-surgeon/`](04-ring1-kernel-surgeon/) | **Ring `-1` AMD SVM Kernel Surgeon** | **75.4 KB** (`75,424 B`) NASM + freestanding zero-libc C | Type-1 hypervisor running `MiniCPM5-2B` across 24 NPT-isolated LAPIC cores to live-patch Linux Ring-0 `#PF`/`#DE`/`#UD` faults (`97.54%` pass@1, `0%` dangerous) |
 | [`05-ebpf-jev/`](05-ebpf-jev/) | **Linux `6.12` eBPF LSM Recurrent Guard** | **21.3 KB** (`21,280 B`) INT8 RNN in eBPF C | `5.65 µs` median hook latency, `0` floats, `21,457` verified insns, `500/500` `0-LSB` parity, `h[32]` across `fork`/`exec`, atomic weight hot-swap |
 | [`06-zero-app-os/`](06-zero-app-os/) | **Zero-App Ephemeral CPU OS** | **116 KB** (`119,256 B`, `19,363` lines NASM) | `0` preinstalled apps, `0` C, `0 GB` disk: `MiniCPM5-2B` generates x86-64 games (`uasm.asm`) into a Ring-3 `W^X/NX` sandbox + Ring-0 `#PF`/`#UD` self-healing ([ISO & weights](https://huggingface.co/alesha-pro/I-Deleted-Linux-ZeroApp-2B)) |
+| [`07-macos-arm64/`](07-macos-arm64/) | **Apple Silicon Port (AArch64 + Metal)** | AArch64 assembly + Metal Shading Language | Native Mach-O, Metal host in assembly; `--gpu` decode 187 tok/s and prefill ~1,575 tok/s on M1 Pro (`Qwen3-0.6B Q8_0`), GPU tokens equal to CPU `--exact` |
 | [`shared/`](shared/) | **Shared x86-64 Assembly Core** | `12,323` lines across 14 NASM files | Reusable `math.asm`, `matmul.asm`, `matmul_sse2.asm`, `transformer.asm`, `tokenizer.asm`, `pretok.asm`, `threads.asm`, `usb2ps2.asm`, `ctxshift.asm`, and `syscalls.asm` |
 | [`scripts/`](scripts/) & [`tests/`](tests/) | **Tooling, Exporters & QA Harnesses** | Python + Shell + C++ reference | `.asmbin` exporters, ISO/UEFI image builders, ISA profile checks (`check_isa.py`), differential parity & benchmark suites |
 

@@ -415,6 +415,8 @@ FUNC(model_load)
     ALLOC   M_BSIN, x20
     mov     x20, #(GPU_BMAX * 4)
     ALLOC   M_BIDS, x20
+    mov     x20, #16
+    ALLOC   M_TOKS, x20
 1:
 
     // ---- constants ----

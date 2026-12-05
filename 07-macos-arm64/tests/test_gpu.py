@@ -52,6 +52,14 @@ def matvec(binp, M, K, rng):
     return ok
 
 
+def argmax(binp, name, x):
+    o = np.frombuffer(run(binp, (4, x.size, 0, 0), x.astype(np.float32).tobytes()), np.uint32)
+    ref = int(np.argmax(x))                       # first index of the maximum
+    ok = int(o[0]) == ref and int(o[1]) == ref
+    print(f"[{'PASS' if ok else 'FAIL'}] argmax {name:22s} n={x.size:6d} gpu={int(o[0])} cpu={int(o[1])} ref={ref}")
+    return ok
+
+
 def q8_rows(M, K, rng):
     w = (rng.standard_normal((M, K)) * 0.05).astype(np.float32)
     wb = w.reshape(M, K // 32, 32)
@@ -113,6 +121,13 @@ def main():
     ok = smoke(binp, 11, 7) and smoke(binp, 1000003, 123456)
     for M, K in [(1, 1024), (3, 64), (9, 1024), (15, 2048), (1001, 1024), (2048, 1024), (1024, 1024), (1024, 2048), (3072, 1024), (1024, 3072), (151936, 1024)]:
         ok = matvec(binp, M, K, rng) and ok
+    v = rng.standard_normal(151936).astype(np.float32)
+    ties = v.copy(); ties[[5000, 77, 150000, 1024]] = v.max() + 1  # max at several places
+    late = v.copy(); late[151935] = v.max() + 1
+    for name, x in [("random vocab", v), ("ties (first wins)", ties), ("all equal", np.zeros(151936, np.float32)),
+                    ("last element", late), ("n=1", v[:1]), ("n=1000 negative", -np.abs(v[:1000]) - 1),
+                    ("n=1025 ties at ends", np.r_[np.float32(3), np.zeros(1023, np.float32), np.float32(3)])]:
+        ok = argmax(binp, name, x) and ok
     for M, K, B in [(64, 64, 1), (1024, 1024, 1), (1000, 1024, 33), (2048, 1024, 128),
                     (1024, 3072, 128), (3072, 1024, 77), (8, 64, 5)]:
         ok = matmul(binp, M, K, B, rng) and ok

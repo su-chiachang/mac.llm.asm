@@ -6,6 +6,8 @@
 //
 //   _gpu_check() -> 0 | -1     model shapes the Metal kernels support
 //   _gpu_forward(tok, pos, want_logits)   one command buffer per token
+//   _gpu_forward_async(pos) -> cb   same, token from M_TOKS[pos & 3], argmax of
+//       the logits to M_TOKS[(pos + 1) & 3] on the GPU; returns without waiting
 //       (splitting it so the GPU starts while the CPU encodes was slower)
 //       (--dump-layers: one command buffer per layer, x written after each)
 //   _gpu_prefill(ids, n, pos0)   n >= 1 prompt tokens at pos0.., batched in
@@ -211,6 +213,13 @@ FUNC(gpu_check)
 1:  mov     x0, #-1
     ret
 
+// _gpu_forward_async(pos) -> cb : feed the token in M_TOKS slot pos & 3 at
+// pos; the command buffer also computes the logits and their argmax into slot
+// (pos + 1) & 3, and is returned committed but not waited for (_gpu_wait).
+FUNC(gpu_forward_async)
+    mov     x1, x0
+    mov     x0, #-1
+    mov     x2, #2
 FUNC(gpu_forward)
     stp     x29, x30, [sp, #-96]!
     mov     x29, sp
@@ -220,12 +229,20 @@ FUNC(gpu_forward)
     stp     x25, x26, [sp, #64]
     stp     x27, x28, [sp, #80]
     GM      x19
-    mov     x27, x0                     // token
+    mov     x27, x0                     // token (-1: M_TOKS slot pos & 3)
     mov     x20, x1                     // pos
-    mov     x21, x2                     // want_logits
-    // cos/sin for pos (CPU, read by the GPU after commit)
-    ldr     x0, [x19, #M_COS]
-    ldr     x1, [x19, #M_SIN]
+    mov     x21, x2                     // 0 no logits, 1 logits, 2 async + argmax
+    // cos/sin for pos (CPU, read by the GPU after commit) in row pos & 1 of
+    // M_BCOS / M_BSIN: the previous token's command buffer may still be reading
+    // the other row
+    and     x9, x20, #1
+    ldr     x10, [x19, #M_HD]
+    lsl     x10, x10, #1                // (hd/2) * 4 bytes
+    mul     x28, x9, x10                // row byte offset, kept for qk_head
+    ldr     x0, [x19, #M_BCOS]
+    add     x0, x0, x28
+    ldr     x1, [x19, #M_BSIN]
+    add     x1, x1, x28
     ldr     x2, [x19, #M_INVF]
     ldr     x3, [x19, #M_HD]
     lsr     x3, x3, #1
@@ -233,6 +250,8 @@ FUNC(gpu_forward)
     bl      _compute_rope_cs
 
     bl      _gpu_begin
+    cmn     x27, #1
+    b.eq    1f
     // x = embed[token]
     ldr     x9, [x19, #M_EMB]
     ldr     x10, [x19, #M_EMB_RS]
@@ -244,7 +263,26 @@ FUNC(gpu_forward)
     ldr     x1, [x19, #M_DIM]
     mov     x2, #256
     bl      _gpu_threads
-
+    b       2f
+1:  // x = embed[M_TOKS[pos & 3]]  (embed_q8_b, one row)
+    ARGF    M_EMB, 0
+    ldr     x9, [x19, #M_TOKS]
+    and     x10, x20, #3
+    add     x0, x9, x10, lsl #2
+    mov     x1, #1
+    bl      _gpu_arg
+    ARGF    M_X, 2
+    U32F    M_DIM, 3
+    U32F    M_EMB_RS, 4
+    mov     x0, #GP_EMBEDB
+    ldr     x1, [x19, #M_DIM]
+    add     x1, x1, #255
+    lsr     x1, x1, #8
+    mov     x2, #1
+    mov     x3, #1
+    mov     x4, #256
+    bl      _gpu_groups3
+2:
     mov     x22, #0                     // layer
     ldr     x23, [x19, #M_LAYERS]
     mov     x24, #0                     // layer * KV layer bytes
@@ -264,8 +302,14 @@ Lg_layer:
     ARGR    x26, 3
     LAYW    M_L_KN
     ARGR    x26, 4
-    ARGF    M_COS, 5
-    ARGF    M_SIN, 6
+    ldr     x9, [x19, #M_BCOS]
+    add     x0, x9, x28
+    mov     x1, #5
+    bl      _gpu_arg
+    ldr     x9, [x19, #M_BSIN]
+    add     x0, x9, x28
+    mov     x1, #6
+    bl      _gpu_arg
     ldr     x9, [x19, #M_KC]
     add     x26, x9, x24
     ARGR    x26, 7
@@ -335,8 +379,25 @@ Lg_final:
     mov     x0, #GP_MATVEC
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
+    cmp     x21, #2
+    b.ne    2f
+    // async: next token = argmax(logits) -> M_TOKS slot (pos + 1) & 3
+    ARGF    M_LOGITS, 0
+    U32F    M_VOCAB, 1
+    ldr     x9, [x19, #M_TOKS]
+    add     x10, x20, #1
+    and     x10, x10, #3
+    add     x0, x9, x10, lsl #2
+    mov     x1, #2
+    bl      _gpu_arg
+    mov     x0, #GP_ARGMAX
+    mov     x1, #1
+    mov     x2, #1024
+    bl      _gpu_groups
+    bl      _gpu_submit                 // x0 = cb
+    b       3f
 2:  bl      Lg_flush
-    ldp     x27, x28, [sp, #80]
+3:  ldp     x27, x28, [sp, #80]
     ldp     x25, x26, [sp, #64]
     ldp     x23, x24, [sp, #48]
     ldp     x21, x22, [sp, #32]

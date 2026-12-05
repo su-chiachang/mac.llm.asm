@@ -20,7 +20,8 @@
 #define GP_MVQKV    15 // matvec_q8_qkv
 #define GP_MVGLU    16 // matvec_q8_glu (gate, up, silu_mul)
 #define GP_QKHEAD   17 // qk_head (QK-norm + RoPE + KV store)
-#define GP_COUNT    18
+#define GP_ARGMAX   18 // argmax_f32 (pipelined greedy decode)
+#define GP_COUNT    19
 
 // matvec kernels: MV_R rows per simdgroup (= MV_R in kernels/gpu.metal),
 // GPU_MV_SG simdgroups per threadgroup -> GPU_MV_ROWS rows per threadgroup

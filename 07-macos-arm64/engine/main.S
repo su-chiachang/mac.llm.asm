@@ -228,6 +228,79 @@ Lrun_turn:
     mov     x26, #0                     // generated
     mov     x21, #0                     // 1 = last token not yet fed
     ldr     x22, [x28, #O_MAXNEW]
+    // --gpu (not --dump-layers): pipelined. While the GPU runs the token at
+    // pos, the CPU already encodes and commits pos + 1, whose input token is
+    // the GPU's own argmax of pos (M_TOKS slots); the CPU only waits for pos.
+    ADDR    x9, _g_use_gpu
+    ldr     x9, [x9]
+    cbz     x9, 5f
+    ADDR    x9, _g_dump_layers_fd
+    ldr     x9, [x9]
+    cbnz    x9, 5f
+    ADDR    x9, g_inflight
+    str     xzr, [x9]
+50: cmp     x26, x22
+    b.hs    59f
+    ldr     x9, [x27, #M_EOS1]
+    cmp     x23, x9
+    b.eq    59f
+    ldr     x9, [x27, #M_EOS2]
+    cmp     x23, x9
+    b.eq    59f
+    str     w23, [x24, x26, lsl #2]
+    add     x26, x26, #1
+    mov     x0, #1
+    mov     x1, x23
+    bl      _tok_write
+    mov     x21, #1
+    cmp     x26, x22
+    b.hs    59f
+    cmp     x19, x20
+    b.hs    59f
+    // the command buffer feeding x23 at x19: already in flight, or start it
+    ADDR    x9, g_inflight
+    ldr     x10, [x9]
+    cbnz    x10, 51f
+    ldr     x9, [x27, #M_TOKS]
+    and     x10, x19, #3
+    str     w23, [x9, x10, lsl #2]
+    mov     x0, x19
+    bl      _gpu_forward_async
+    ADDR    x9, g_inflight
+    str     x0, [x9]
+51: // start pos + 1 now if its token (the argmax of pos) will be fed:
+    // generated + 1 < max_new and pos + 1 < ctx (same rule as the loop below)
+    mov     x0, #0
+    add     x9, x26, #1
+    cmp     x9, x22
+    b.hs    52f
+    add     x9, x19, #1
+    cmp     x9, x20
+    b.hs    52f
+    add     x0, x19, #1
+    bl      _gpu_forward_async
+52: ADDR    x9, g_inflight
+    ldr     x10, [x9]
+    str     x0, [x9]                    // in flight: pos + 1 (or none)
+    mov     x0, x10
+    bl      _gpu_wait                   // pos done: its argmax is in the slot
+    cbnz    x0, 58f
+    add     x19, x19, #1
+    mov     x21, #0
+    ldr     x9, [x27, #M_TOKS]
+    and     x10, x19, #3
+    ldr     w23, [x9, x10, lsl #2]
+    b       50b
+59: bl      _now_ns                     // stats end before the drain
+    str     x0, [x28, #O_T2]
+    ADDR    x9, g_inflight              // speculative pos + 1 (EOS): discard
+    ldr     x0, [x9]
+    cbz     x0, 71f
+    str     xzr, [x9]
+    bl      _gpu_wait
+    cbz     x0, 71f
+58: mov     w0, #1
+    bl      _exit
 5:  cmp     x26, x22
     b.hs    7f
     ldr     x9, [x27, #M_EOS1]
@@ -256,6 +329,7 @@ Lrun_turn:
     b       5b
 7:  bl      _now_ns
     str     x0, [x28, #O_T2]
+71:
     mov     x0, #1
     ADDR    x1, s_nl
     bl      _put_str
@@ -763,4 +837,5 @@ g_opt:
 
     .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6
+    .zerofill __DATA,__bss,g_inflight,8,3   // pipelined decode: committed cb or 0
     .zerofill __DATA,__bss,g_line,LINE_MAX,6

@@ -128,6 +128,26 @@
   - 驗證：`make test`、`make verify`（含 `compare_gpu_cpu.py`）全部通過，GPU 與 CPU `--exact` 的 token 完全一致
   - 試過但沒有採用：一個 token 拆成多個 command buffer（每 4 層先 commit），想讓 GPU 跟 CPU 編碼重疊，結果短 decode 反而慢約 3%（168 → 163 tok/s）
   - 剩下的：每 token GPU 約 5.9 ms（matvec 4.1 ms），token 之間約 0.7 ms 是 CPU 同步與取樣。rmsnorm 併進 matvec 要每個 threadgroup 重算一次範數，未做
+- **M3.3 prefill matmul 改寫**（2026-12-05，參考 llama.cpp `kernel_mul_mm` 的 `prec_f32` 版本）
+  - threadgroup memory 改成 8×8 分塊排列（每塊 64 個連續 float），`simdgroup_load` stride 8，沒有 bank conflict，W 也不用轉置載入
+  - 整塊在界內時直接 `simdgroup_store` 到 device memory，不再用 Cs 暫存。threadgroup memory 從 20 KB 降到 12 KB，每個核心可同時放 2 個 threadgroup
+  - 仍是 FP32，數值等級不變：1616 token prefill 1075 → 約 1360 tok/s，419 token prompt 的 GPU 時間 328 → 228 ms。`make test`、`make verify` 全部通過
+  - 單獨量 matmul（一個 128 token chunk、28 層）：62.4 → 38.6 ms，1.81 → 2.92 TFLOPS（理論峰值約 5.3）
+  - 試過但沒有採用：W 改用 float4 寫入 + 轉置載入（2.65 TFLOPS，較慢）；下一個 k 區塊預先載入暫存器（2.89，沒差，每核心 2 個 threadgroup 已經藏住延遲）
+- **M3.4 prefill attention softmax**（2026-12-05）
+  - 逐段拿掉 `attn_prefill` 的各階段量時間，發現 softmax 占約 60%：原本每個 simdgroup 依序處理 8 列，每列 2 次 32-lane 歸約
+  - 改成 8 列同時處理：每列 4 個 lane、每個 lane 8 個位置，歸約只要 2 次 shuffle。公式不變（仍用 `precise::exp`）
+  - 單獨量（128 token chunk × 28 層，pos0 = 1920）：77 → 54 ms。端到端 prefill：1616 token 約 1575 tok/s，419 token 約 1350 tok/s
+  - 試過但沒有採用：K/V tile 從 32 改成 16 個位置，讓每核心能放 2 個 threadgroup，反而慢 1.5 倍
+  - 未採用但可選：`fast::exp` 再快約 17%，但精度較低，數值會偏離 `--exact`
+- **M3.5 decode 管線化**（2026-12-05）
+  - 量測：每個 token GPU 約 5.84 ms、wall 約 6.43 ms，約 0.6 ms（9%）是 GPU 在等 CPU（等待喚醒、CPU argmax、印 token、編碼下一個 token）
+  - 做法：GPU 自己做 argmax（`argmax_f32`，同值取第一個 index，跟 `_argmax_f32` 一樣），結果寫進 `M_TOKS` 的 4 個 slot（`pos & 3`）；下一個 token 的 command buffer 從 slot 讀 token（`embed_q8_b`）。CPU 在 GPU 跑 pos 時就先編碼並 commit pos + 1，只等 pos 完成
+  - 配套：`_gpu_submit`（commit、retain、pop autorelease pool）/ `_gpu_wait(cb)`；RoPE cos/sin 依 `pos & 1` 用兩列，避免覆蓋執行中的 command buffer 正在讀的那列；所有離開迴圈的路徑都先等掉執行中的 command buffer，`O_T2` 在那之前記錄
+  - 只在 `--gpu` 且沒有 `--dump-layers` 時使用，其他情況仍走原本的同步迴圈
+  - 結果：decode 50 個 token 169 → 187 tok/s，400 個 146 → 160，2000 個 108 → 114
+  - 驗證：`make test`（新增 argmax 測試，含同值、全相同、最後一個元素）、`make verify` 全部通過；生成 2000 個 token 連跑 3 次完全相同且等於 CPU `--exact`；context 滿（`-c 256`）、`-n` 1/2/3/17 都跟 CPU 一致
+  - 試過但沒有採用：把兩個 rmsnorm 併進 `qkv` / `glu` matvec（每個 threadgroup 自己算範數），反而 169 → 147 tok/s，因為每個 threadgroup 都要先讀完整個 x 並做一次歸約才能開始讀權重
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
   - `sample_top_p`（temperature 取樣）
   - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
@@ -135,7 +155,7 @@
   - GGUF 載入
   - Qwen3.5 專用：`sigmoid_mul`、`scale_f32`、`conv4_step`、`deltanet_head`。Qwen3.5-2B 是主要目標之一，要用到這些
   - 效能調校：多行並行、prefetch
-  - GPU：decode 剩下的 dispatch 與 CPU 同步開銷（M3.2 後約 169 tok/s）、prefill matmul 調校（目前約 1.4 TFLOPS）、FP16 KV cache（選配，會改變數值）、Q4 kernel
+  - GPU：decode 剩下的小 kernel 開銷（M3.5 後約 187 tok/s）、prefill attention 的其餘部分（softmax 仍約占一半；QK 用轉置載入 K）、FP16 KV cache（選配，會改變數值）、Q4 kernel
 - **驗證基準的注意事項**：`verify_ref.py` 的 `matvec_q8_f32` 是 Q8_0 權重 × FP32 啟動值，相當於 x86 的 `FAST_Q8=0`，arm64 用 `--exact` 對應它（`_matmul_q8_f32_range`）。預設模式跟 x86 預設一樣是 `FAST_Q8=1`，會把啟動值量化成 Q8_0，所以另寫了 `tests/verify_q8act.py` 當它的參考。`--compare-asm` 只要求 CLI 介面相同，原生的 Mach-O 也能用
 
 選配（研究性質）：Apple AMX 矩陣運算、直接寫 AGX 機器碼、35B MoE。

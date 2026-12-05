@@ -111,6 +111,7 @@
 #define M_BCOS      536   // [B][head_dim/2]
 #define M_BSIN      544   // [B][head_dim/2]
 #define M_BIDS      552   // [B] u32 token ids
+#define M_TOKS      560   // --gpu: 4 u32 token slots, pipelined decode (pos & 3)
 #define M_SIZEOF    640
 
 // GPU attention split (kernels/gpu.metal attn_part / attn_merge)
