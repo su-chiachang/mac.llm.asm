@@ -16,8 +16,9 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu verify clean
-all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler verify clean
+all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
+     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler
 
 $(BUILD):
 	mkdir -p $@
@@ -44,7 +45,7 @@ $(BUILD)/test_%.o: tests/test_%.S kernels/macros.h | $(BUILD)
 $(BUILD)/test_%: $(BUILD)/test_%.o $(KERNELS)
 	$(CC) $(ARCH) $^ -o $@
 
-test: test-math test-q4 test-q8 test-ops test-gpu
+test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler
 test-math: $(BUILD)/test_math
 	$(PY) $(REPO)/scripts/test_math.py $(BUILD)/test_math
 
@@ -86,6 +87,19 @@ verify: $(BUILD)/llm-asm
 	$(PY) tests/compare_gpu_cpu.py $(BUILD)/llm-asm --model $(MODEL)
 
 .PRECIOUS: $(BUILD)/%.o
+
+# M4: 00-engine/runtime/scheduler (paged KV, radix cache, batching, speculative
+# verification) as an AArch64 dylib; the original ctypes reference suite runs
+# unchanged against it. (The ELF GNU_STACK check has no Mach-O counterpart.)
+SCHED     := runtime/scheduler
+SCHED_DEP := $(SCHED)/scheduler.S $(SCHED)/scheduler_abi.h
+$(BUILD)/libscheduler.dylib: $(SCHED_DEP) | $(BUILD)
+	$(CC) $(ARCH) -I$(SCHED) -dynamiclib $(SCHED)/scheduler.S -o $@
+$(BUILD)/test_scheduler: $(SCHED)/test_native.S $(SCHED_DEP) | $(BUILD)
+	$(CC) $(ARCH) -I$(SCHED) $(SCHED)/test_native.S $(SCHED)/scheduler.S -o $@
+test-scheduler: $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler
+	$(BUILD)/test_scheduler
+	$(PY) $(REPO)/00-engine/runtime/scheduler/test_reference.py $(BUILD)/libscheduler.dylib
 
 clean:
 	rm -rf $(BUILD)

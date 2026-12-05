@@ -148,6 +148,12 @@
   - 結果：decode 50 個 token 169 → 187 tok/s，400 個 146 → 160，2000 個 108 → 114
   - 驗證：`make test`（新增 argmax 測試，含同值、全相同、最後一個元素）、`make verify` 全部通過；生成 2000 個 token 連跑 3 次完全相同且等於 CPU `--exact`；context 滿（`-c 256`）、`-n` 1/2/3/17 都跟 CPU 一致
   - 試過但沒有採用：把兩個 rmsnorm 併進 `qkv` / `glu` matvec（每個 threadgroup 自己算範數），反而 169 → 147 tok/s，因為每個 threadgroup 都要先讀完整個 x 並做一次歸約才能開始讀權重
+- **M4.1 scheduler（`runtime/scheduler/`）**：把 `00-engine/runtime/scheduler`（paged KV、radix prefix cache、continuous batching、speculative verification，約 1,400 行 NASM）逐行翻成 AArch64，輸出 `libscheduler.dylib`
+  - 保留原本的 label 與流程，方便對照；暫存器固定對應（`rdi`→x0 … `rbx`/`rbp`/`r12`–`r15`→x19–x24），內部函式沿用 x86 的「回傳值在 rax」慣例改用 x9，對外的 `sb_*` 是薄包裝：把 u32 參數零延伸、呼叫內部函式、`x0 = x9`
+  - x86 用 CF 回傳的 `verify_window` / `bounded_draw` 改成 x15 = 0/1；`rep movs/stos` 改迴圈；`div` 改 `udiv` + `msub`；`mmap` 改走 libSystem（失敗是 -1，不是 `-errno`）
+  - 驗證：原版 `test_reference.py`（ctypes）一字不改直接跑 dylib，7 組全部通過；`test_native` 改成 libSystem 的 `main`，呼叫順序不變；兩者都掛進 `make test`（`make test-scheduler`）
+  - 原版 Makefile 用 `readelf` 檢查 ELF 的 `GNU_STACK`，Mach-O 沒有對應的東西，所以拿掉
+- **M4 待做**：HTTP server（epoll → kqueue；`test_server.py` 用到 `/proc`、`/dev/nvidia` 和 ELF 檢查，要改寫）、Phase 03 訓練器（AVX2 → NEON，`verify_train_ref.py`）
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
   - `sample_top_p`（temperature 取樣）
   - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
