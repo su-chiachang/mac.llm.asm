@@ -16,9 +16,9 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler verify clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http verify clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
-     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler
+     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server
 
 $(BUILD):
 	mkdir -p $@
@@ -45,7 +45,7 @@ $(BUILD)/test_%.o: tests/test_%.S kernels/macros.h | $(BUILD)
 $(BUILD)/test_%: $(BUILD)/test_%.o $(KERNELS)
 	$(CC) $(ARCH) $^ -o $@
 
-test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler
+test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http
 test-math: $(BUILD)/test_math
 	$(PY) $(REPO)/scripts/test_math.py $(BUILD)/test_math
 
@@ -100,6 +100,16 @@ $(BUILD)/test_scheduler: $(SCHED)/test_native.S $(SCHED_DEP) | $(BUILD)
 test-scheduler: $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler
 	$(BUILD)/test_scheduler
 	$(PY) $(REPO)/00-engine/runtime/scheduler/test_reference.py $(BUILD)/libscheduler.dylib
+
+# M4: 00-engine/runtime/http-server (OpenAI-style HTTP/1.1 server, epoll -> kqueue).
+# The macOS test keeps every protocol assertion of the original and swaps only
+# the Linux /proc and ELF introspection (pgrep, lsof, otool).
+HTTP     := runtime/http-server
+HTTP_SRC := $(wildcard $(HTTP)/*.S $(HTTP)/*.inc $(HTTP)/*.h)
+$(BUILD)/asm-llm-server: $(HTTP_SRC) | $(BUILD)
+	$(CC) $(ARCH) -I$(HTTP) $(HTTP)/server.S -o $@
+test-http: $(BUILD)/asm-llm-server
+	$(PY) $(HTTP)/test_server.py $(BUILD)/asm-llm-server
 
 clean:
 	rm -rf $(BUILD)

@@ -153,7 +153,13 @@
   - x86 用 CF 回傳的 `verify_window` / `bounded_draw` 改成 x15 = 0/1；`rep movs/stos` 改迴圈；`div` 改 `udiv` + `msub`；`mmap` 改走 libSystem（失敗是 -1，不是 `-errno`）
   - 驗證：原版 `test_reference.py`（ctypes）一字不改直接跑 dylib，7 組全部通過；`test_native` 改成 libSystem 的 `main`，呼叫順序不變；兩者都掛進 `make test`（`make test-scheduler`）
   - 原版 Makefile 用 `readelf` 檢查 ELF 的 `GNU_STACK`，Mach-O 沒有對應的東西，所以拿掉
-- **M4 待做**：HTTP server（epoll → kqueue；`test_server.py` 用到 `/proc`、`/dev/nvidia` 和 ELF 檢查，要改寫）、Phase 03 訓練器（AVX2 → NEON，`verify_train_ref.py`）
+- **M4.2 HTTP server（`runtime/http-server/`）**：把 `00-engine/runtime/http-server`（OpenAI 相容的 HTTP/1.1 server，約 3,400 行 NASM）翻成 AArch64，輸出 `build/asm-llm-server`
+  - `CALL`/`RET` 巨集完全照 x86 的呼叫方式：回傳位址放在堆疊上（16 byte 一格）。所以原版「掉進下一個函式」「跳進函式中間」「JSON 解析器直接重設 `rsp`」這些寫法都能照搬；NZCV 在 `CALL`/`RET` 之間不變，用 ZF 回傳的函式照舊，用 CF 回傳的改成 ARM 的 C 旗標
+  - epoll 用 kqueue 模擬（`kq_change` / `kq_wait`），每個 fd 記錄目前註冊了哪些 filter：要 `EPOLLIN` 就是 level-triggered 的 `EVFILT_READ`；只要 `EPOLLRDHUP` 就用 `EV_CLEAR` 的 `EVFILT_READ`，推論期間有資料進來也不會讓事件迴圈空轉；`EPOLLOUT` 對應 `EVFILT_WRITE`。`EV_EOF` 帶 socket 錯誤時當成 ERR|HUP（中途斷線），乾淨的 EOF 當成 RDHUP（半關閉）。epoll 就算 mask 是 0 也會回報 ERR/HUP，所以 client socket 至少保留 `EV_CLEAR` 的讀取 filter：client 半關閉之後再送 RST，推論中的請求也會馬上中斷，不用等下一次 `send` 才發現
+  - syscall 改走 libSystem：`SYS` 巨集回傳 `-errno`，而且保留參數暫存器，跟 x86 `syscall` 一樣。`fcntl` 是 variadic，第三個參數要放在堆疊上。macOS 的 `sockaddr_in` 第一個 byte 是 `sin_len`；沒有 `MSG_NOSIGNAL`，所以全域忽略 SIGPIPE（原版本來就有忽略）
+  - macOS 沒有 `PR_SET_PDEATHSIG`：server 被 SIGKILL 時，engine 改由 stdin 的 EOF 得知要結束（ABI 本來就規定 stdin 關閉代表 shutdown）
+  - 驗證：`runtime/http-server/test_server.py` 是原版測試的 macOS 版，HTTP/JSON/SSE/IPC/並行/中斷的斷言一行都沒改，只把 Linux 專屬的檢查換掉：`/proc` 子程序 → `pgrep -P`、`/proc/<pid>/fd` → `lsof`、ELF 檢查 → Mach-O 只連 libSystem。原版檢查沒開 `/dev/nvidia`，用意是確認 HTTP process 不持有 GPU；這裡改由「只連 libSystem（沒有 Metal framework）」保證。外部 adapter 直接用原版的 `test_adapter.py`。連跑 4 次都通過，stress 前後都是 7 個 fd（跟 Linux 的結果一樣），mock 串流中位數：headers 0.26–0.38 ms、第一個內容 0.27–0.39 ms、6.2–7.6 萬 byte token/s。已掛進 `make test`（`make test-http`）
+- **M4 待做**：Phase 03 訓練器（AVX2 → NEON，`verify_train_ref.py`）
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
   - `sample_top_p`（temperature 取樣）
   - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
