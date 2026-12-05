@@ -1,0 +1,146 @@
+# 07-macos-arm64：llm.asm 的 Apple Silicon 原生移植計畫
+
+範圍：**CPU（AArch64 NEON 組語）+ Metal GPU**。裸機 OS（Phase 02 / `00-engine/baremetal`）不在範圍內。
+
+## 目標機器與限制
+
+- 開發機：Apple M1 Pro、32 GB 統一記憶體、8 個效能核心 + 2 個節能核心、macOS 26。
+- ISA：有 `FEAT_DotProd`、`FEAT_FP16`；**沒有** I8MM、BF16、SME。kernel 只能用 `SDOT`、`FMLA`、`FCVT`，不能用 `smmla`。
+- 不能零 libc：arm64 macOS 會直接殺掉 static、不連 libSystem 的 Mach-O（實測 exit 137）。規則是：CPU 路徑**只用 libSystem**，所有運算都手寫組語，不用 C runtime 的計算函式。M3 起另外連 Metal、Foundation、libobjc，但 host 端仍是組語（透過 `objc_msgSend` 呼叫），沒有 Objective-C 或 Swift 原始碼；GPU kernel 用 MSL 寫。
+- Darwin 的 syscall 號碼沒有公開、也不保證穩定，所以一律走 libSystem 匯出的函式，不直接寫 `svc #0x80`。
+- 模型：主要目標是 Qwen3-0.6B、Qwen3-1.7B、Qwen3.5-2B。Qwen3.5-35B-A3B Q4_K_M（20.5 GiB）是延伸目標；Qwen4-35B-A3B 加上 PLE 表放不進 32 GB。
+
+## 驗證基準
+
+- `scripts/verify_ref.py`：獨立的 NumPy 參考實作，吃 `.asmbin` 格式的 Qwen3-0.6B Q8_0，所有數值都以它為準。
+- `scripts/test_math.py`、`scripts/test_q4.py`：比對 kernel 與 NumPy 的結果。
+- CI 用的參考提示詞與預期回覆（`scripts/test_qemu_boot.py --expect-text assist`）。
+
+## 與原版的對照
+
+| 原版 | 本移植 |
+|---|---|
+| `shared/*.asm` AVX2/FMA/F16C | `07-macos-arm64/kernels/*.S` NEON |
+| `clone` + `futex` 執行緒池 | `pthread_create` + `os_sync_wait_on_address`（macOS 14.4 以上）或 `__ulock_wait` |
+| `sched_getaffinity` / cgroup | `sysctl hw.perflevel0.physicalcpu`，只用效能核心 |
+| `mmap` / `madvise` / `openat` | libSystem 的同名函式 |
+| SM86 SASS + `nvrm` ioctl | 從組語透過 `objc_msgSend` 呼叫 Metal，kernel 用 `.metal` 寫 |
+| `PORTING_GPU.md` 的 8 個 HAL 函式 | `alloc`→`MTLBuffer`（Shared）、`submit_compute`→command buffer、`wait_u64`→`MTLSharedEvent`、`dma_copy`→不需要（統一記憶體） |
+
+## 里程碑
+
+| # | 內容 | 通過標準 |
+|---|---|---|
+| M0 | 工具鏈（`nasm`、`llvm`、numpy）、在 macOS 上建出 x86 版、取得 Qwen3-0.6B Q8_0 `.asmbin`、產生 NumPy 參考輸出 | 能在 macOS 上 `make all`；`verify_ref.py` 產出參考 token 序列 |
+| M1 | NEON kernel：Q8_0/Q4_0/Q4_K GEMV、RMSNorm、RoPE、SwiGLU、softmax、attention | 比對 NumPy，誤差在 `test_math.py` / `test_q4.py` 的容許範圍內 |
+| M2 | Phase 01 原生 CLI：GGUF/`.asmbin` 載入、執行緒池、tokenizer、聊天迴圈、GQA attention | 提示詞 token ID 與參考完全相同；第一個 token 的 logits 餘弦相似度 ≥ 0.9999，top-10 相同；greedy 輸出前 N 個 token 一致。若要求逐 token 完全一致，需另做 FP32 啟動值的 Q8_0 kernel（見下方說明） |
+| M3 | Metal 路徑：先跑煙霧 kernel（`out[tid] = tid*3 + base`），再做最小解碼集 | GPU 與 CPU 的 logits 一致，argmax 相同 |
+| M4 | 移植 `00-engine/runtime`（HTTP/JSON/scheduler）與 Phase 03 訓練器 | `test_server.py`、`test_reference.py`、`verify_train_ref.py` 通過 |
+
+## 進度
+
+- **M0**（2026-12-05）：`make all` 在 macOS 上建出 x86 版（`brew install nasm llvm lld`；`Makefile` 補上 Homebrew `lld` 的路徑；`scripts/ci_fetch_model.sh` 修正 bash 3.2 展開空陣列的問題）。已產生 `models/qwen3-0.6b-q8_0.asmbin`（sha256 `14dc92c1…`）。NumPy 參考輸出存在 `07-macos-arm64/ref/qwen3-0.6b-q8_0.default.txt`：提示詞 25 個 token，生成 32 個 token，第一個 token 的 top-1 是 id 32。
+- **M1**（2026-12-05）：`make -C 07-macos-arm64 test` 全部通過，共 23 項。
+  - `scripts/test_math.py`（原檔未改）：expf 6e-8、sin/cos 3e-8、rope 頻率 6e-17、rmsnorm 2e-7、silu 1e-7、Q8_0 v1/v2 1e-7 / 5e-7
+  - `scripts/test_q4.py`（原檔未改）：Q4_0 與 Q4_K 共 15 組，啟動值量化 bit-exact、切分行 bit-exact、rel_err ≤ 1.4e-6
+  - `tests/test_ops.py`（新增）：softmax、RoPE、vec_add、argmax、dot、saxpy，另加不定長度的情況（softmax n=1/3/5/257、silu/vec_add/saxpy n=7、dot n=131，並檢查緩衝區尾端沒被寫壞）。attention 的 softmax 長度是 `pos+1`，所以必須支援任意 n
+- **M2**（2026-12-05）：`07-macos-arm64/build/llm-asm` 原生 CLI 完成，`engine/*.S` 共約 1,700 行，只連 libSystem。
+  - 內容：`.asmbin` v1/v2 載入、forward pass、GQA attention、BPE tokenizer、Qwen3 chat template、greedy decode、pthread 工作池、`--chat` 多輪對話、`--exact`
+  - 參數與 stderr 格式都跟 x86 版相同，所以原檔未改的 `verify_ref.py --compare-asm` 可以直接驅動它
+  - `make verify` 通過：
+    - `--exact` 對 `verify_ref.py`：prompt token 相同，cos = 1.000000000，max diff 1.4e-5，greedy 52/52 個 token 完全一致，1 執行緒與 8 執行緒結果相同
+    - 長序列：`--exact` 生成 280 個 token 也 280/280 完全一致（位置到約 310，cos 1.0，max diff 2.6e-5）
+    - 預設模式（Q8 啟動值）對 `tests/verify_q8act.py`：top-5 相同，cos 0.99964，前 31 個 token 一致
+  - 預設模式差距的來源（已查證，不是 kernel 錯誤）：
+    - `make test-q8`：Q8_0×Q8_0 kernel 在實際形狀（K = 1024–16384、M 到 300、切分行）下，啟動值量化 bit-exact，rel err ≤ 1.3e-7，切分結果 bit-exact
+    - `--dump-layers` 逐層比對（單 token "A"）：第 0–26 層 hidden state 的相對誤差都 ≤ 6e-6，第 27 層（最後一層）跳到 3.9e-4。最後一層的 MLP 會把維度 35 的巨大啟動值從約 6500 抵消到約 2400，相減放大了 1 ulp 的差異
+    - 單層重播（用引擎自己的上一層輸出當輸入，跑參考實作的那一層）：第 1、13、26、27 層跟引擎的相對誤差都 ≤ 2e-7，可見每一層本身都算對了。進入第 27 層的差只有 0.037；參考實作吃引擎的輸入與吃自己的輸入，第 27 層輸出就差 0.92，恰好等於引擎與參考實作在該層的實測差（0.92）。所以放大來自這一層本身的運算，引擎沒有錯
+    - 參考實作自己對自己：只把 rmsnorm 的平方和改成 f64，25 token 的預設提示詞 cos 就降到 0.99965，比引擎的 0.99964 只差一點。所以這個量級的差距是 Q8 量化把捨入差異放大的結果，跟提示詞有關，不是固定的底線
+  - 載入器會驗證模型：只接受 Qwen3、QK-norm、tied Q8_0 embedding、2^19 槽的 merge 表；所有張量與 tokenizer 表的範圍都要在檔案內。不符合時印出具體錯誤（測過截斷檔、Q4 flag、沒有 QK-norm、untied、越界 offset），不會默默產生亂碼
+  - `--chat`：多輪記憶、`/clear`、`/think`、`/nothink`、`/quit` 都測過
+  - 效能（M1 Pro，Qwen3-0.6B Q8_0，8 個效能核心）：decode 約 130–142 tok/s；prefill 約 76–155 tok/s，目前是逐 token 做，還沒做批次 prefill
+  - 執行緒要設 `QOS_CLASS_USER_INTERACTIVE`，否則 8 執行緒時會被排到節能核心，decode 掉到 45 tok/s
+- **M3**（2026-12-05）：Metal 路徑完成，用 `llm-asm --gpu` 開啟。
+  - Host：`engine/metal.S`，用組語透過 `objc_msgSend` 呼叫 Metal
+    - selector 在初始化時快取，每個 command buffer 包在 autorelease pool 裡
+    - 會檢查 command buffer 的狀態，MSL 編譯錯誤會印出來
+  - MSL 內嵌在 binary 裡（`.incbin kernels/gpu.metal`），執行時才編譯，使用 `MTLMathModeSafe`。不依賴需要另外下載的 Metal toolchain
+  - 統一記憶體：模型檔的 mmap 和所有 CPU 緩衝區都用 `newBufferWithBytesNoCopy` 包成 MTLBuffer，CPU 和 GPU 共用同一塊記憶體，不需要複製
+  - Kernel（`kernels/gpu.metal`）：Q8_0×FP32 matvec、embedding、rmsnorm（也處理 QK-norm）、RoPE、KV 存取、GQA attention、vec_add、SiLU。數學跟 CPU 的 `--exact` 相同
+  - Forward pass（`engine/forward_gpu.S`）：一個 token 編碼成一個 command buffer，約 507 次 dispatch（每層 18 次 × 28 層，加上 embedding、最後的 norm、LM head）。`--dump-layers` 時改成逐層送出，方便比對
+  - 驗證：
+    - `make test-gpu`：煙霧 kernel（n = 11、1000003）；matvec 在實際形狀（K = 1024–3072，含 151936×1024 的 LM head）上，跟 float64 的相對誤差 ≤ 2.4e-7，跟 NEON 的差 ≤ 4.6e-7
+    - 原檔未改的 `verify_ref.py --compare-asm` 對 `--gpu`：cos = 1.000000000，greedy 52/52；長序列 280/280 個 token 完全一致
+    - 連跑兩次，logits 和 token 都 bit-identical
+    - 逐層 hidden state 跟 CPU `--exact` 的相對誤差 ≤ 7e-6
+    - `--gpu --chat` 多輪對話的 token 序列跟 CPU 完全相同
+  - 效能（Qwen3-0.6B）：decode 約 140 tok/s（生成 50 個 token），跟 CPU 8 執行緒差不多。prefill 約 70–100 tok/s，目前逐 token 送出
+    - 實測瓶頸（`GPUEndTime − GPUStartTime` 加總後跟牆鐘時間比較，llm-asm 在 `--gpu` 時會印出）：GPU 忙碌時間佔 76–91%，所以瓶頸在 GPU kernel 本身，不在 CPU 端的編碼與 dispatch
+    - 換算有效頻寬：400 個 token 時每個 token 約 8.2 ms GPU 時間，約 78 GB/s，只有 M1 Pro 的四成左右
+    - 序列一長就變慢：50 個 token 時 140 tok/s，400 個時 112，2000 個時 59。attention kernel 一個 head 只用一個 threadgroup（共 16 個），而且對 t 是循序迴圈，是下一個要優化的地方
+    - 記憶體：生成 50 個和 2000 個 token 時，最大 RSS 都是 17.8 MB，autorelease pool 沒有洩漏
+  - 一併修掉的 bug：thread pool 的 worker 原本在啟動時才讀 `tp_gen` 當「已看過的世代」。如果第一個工作在 worker 啟動前就發出，worker 會跳過它，主執行緒就永遠等下去。連結 Metal 之後 thread 啟動變慢，8 執行緒時穩定重現。現在 worker 從世代 0 開始，修好後 2/8/16 執行緒各跑 6 次都正常
+- **M3.1 GPU attention 與 prefill 優化**（2026-12-05）
+  - Attention 沿 t 切分（flash-decoding）：`attn_part` 一個 threadgroup 處理 (kv head, part, token)，一次讀 K/V 就算完該 kv head 底下的所有 GQA query head（0.6B 是 2 個），用 online softmax，輸出未正規化的 {acc, m, l}。`attn_merge` 依 p = 0..np−1 的固定順序合併，沒有 atomics。part 長度只由 (n, token 數) 決定，所以連跑結果 bit-identical
+    - decode：part 粒度 16、最多 16 段。n ≤ 16 時只有一段，直接寫輸出，不發 merge
+  - 批次 prefill（`_gpu_prefill`，每 128 個 token 一個 command buffer）
+    - `matmul_q8`：Q8_0 權重 × FP32 啟動值，`simdgroup_float8x8`，tile 是 64 列 × 32 token。每個 Q8_0 block 先反量化（q·s）到 threadgroup memory。數值是先乘 scale 再累加，跟 `--exact` 的「block 內點積後再乘 scale」捨入順序不同，對 float64 的相對誤差 ≤ 3.4e-6
+    - `attn_prefill_{128,64}`：flash-attention 形式的因果 attention。一個 threadgroup 處理 64 個 query 列（token × GQA head），每 32 個位置把 K、V 各搬進 threadgroup memory 一次，QKᵀ 和 PV 都用 simdgroup 矩陣運算。依 head_dim 特化，讓 Q/O 留在暫存器；threadgroup 列另外 +4 float 的 padding，避免 bank conflict
+    - 另外加了 `embed_q8_b`、`rope_b`、`kv_store_b`。cos/sin 仍由 CPU 用同一份 `_compute_rope_cs` 逐位置算，所以 RoPE 數值跟逐 token 路徑相同
+    - `--dump-layers` 和只有 1 個 token 的 prompt 照舊走逐 token 的 `_gpu_forward`。批次結束後，`M_X` 放最後一個 token 經 final norm 的 hidden state，`M_LOGITS` 放它的 logits（`--dump-hidden`、`--dump-logits` 不受影響）
+  - 驗證
+    - `make test-gpu`：attention 涵蓋 part 邊界（n = 15/16/17、63/64/65、256/257）、GQA group 1/2/4/8、hd 64/128、B = 1…128 的因果批次；matmul 涵蓋 B = 1/5/33/77/128 和 M = 1000（不是 tile 的倍數）。全部對 float64 的相對誤差 ≤ 3.4e-6
+    - `make verify`：`--gpu` 對 `verify_ref.py` 的 cos = 1.000000000，greedy 52/52
+    - `tests/compare_gpu_cpu.py`（新增，已接進 `make verify`）：`--gpu` 對 CPU `--exact`
+      - 600 個 token 的生成：600/600 一致
+      - 412 token 的 prompt（4 個 chunk）、`-c 512`、三輪 `--chat`（prefill 的 pos0 > 0）都一致，prefill logits 的 cos ≥ 0.9999998
+    - prompt 長度 1、2、127、128、129、257（chunk 邊界）：logits 和 hidden state 的 cos ≥ 0.9999996，token 完全一致
+    - 連跑三次：logits 和 300 個生成 token 都 bit-identical
+  - 效能（M1 Pro，Qwen3-0.6B Q8_0，`--gpu`）：
+
+    | | 之前 | 之後 |
+    |---|---|---|
+    | decode，生成 50 個 token | 139 tok/s | 138 tok/s |
+    | decode，400 個 | 112 | 122 |
+    | decode，2000 個 | 59 | 92 |
+    | prefill，412 token 的 prompt | 118 tok/s | 1010 tok/s（8.5×） |
+    | prefill，1612 token | — | 1075 tok/s |
+    | prefill，21 token | 70–90 | 133 |
+
+    - 長序列 decode 剩下的變慢來自 FP32 KV cache 的頻寬：2000 個 token 時每個 token 要讀約 460 MB 的 K/V（28 層 × 8 個 kv head × 2000 × 128 × 4 B × 2），實測約 124 GB/s。要再改善得把 KV cache 改成 FP16，但數值就不再等於 `--exact`
+    - 短 prompt 的 prefill 有約 110 ms 不是花在 GPU 上，看起來是第一個 command buffer 時 600 MB 權重 mapping 的 first-touch 成本。原本逐 token 的路徑在第一個 token 也付同樣的成本
+    - 1612 token 的 prefill：GPU 時間 1.38 s，其中 attention 約 0.52 s，其餘（主要是 matmul）約 0.85 s，約 1.4 TFLOPS
+  - 試過但沒有採用：
+    - attention 直接從 device memory `simdgroup_load` K/V，不經 threadgroup memory：轉置讀取很慢，反而慢 2 倍
+    - matmul 的 token tile 從 32 加到 64：16 個累加矩陣溢出暫存器，慢 4 倍
+- **M3.2 GPU decode 優化**（2026-12-05）
+  - 診斷：先前寫的「matvec 約 80 GB/s」是端到端數字（約 600 MB × 138 tok/s）。單獨量 matvec kernel 約 125 GB/s（lm_head 150 GB/s），每個 token 另有約 2 ms 花在約 520 次 dispatch 的小 kernel 與 dispatch 間隙上（實測單次 dispatch 約 2.8 µs）
+  - matvec 核心：每個 simdgroup 算 2 列（`MV_R`），128 threads（`GPU_MV_*` 在 `gpu.h`），x 先載入暫存器。matvec 單獨約 4.1 ms/token（原本 5.0 ms），lm_head 約 185 GB/s
+  - 融合：`matvec_q8_qkv`（q/k/v 一次 dispatch）、`matvec_q8_glu`（gate、up、silu_mul）、`matvec_q8_add`（o / down 投影直接加回殘差）、`qk_head`（QK-norm + RoPE + 寫 KV cache）。每層 dispatch 從約 18 次降到 8–9 次。prefill 不受影響
+  - 結果（M1 Pro，`--gpu`）：
+
+    | | M3.1 | M3.2 |
+    |---|---|---|
+    | decode，生成 50 個 token | 138 tok/s | 169 tok/s |
+    | decode，400 個 | 122 | 147 |
+    | decode，2000 個 | 92 | 98–105 |
+
+  - 驗證：`make test`、`make verify`（含 `compare_gpu_cpu.py`）全部通過，GPU 與 CPU `--exact` 的 token 完全一致
+  - 試過但沒有採用：一個 token 拆成多個 command buffer（每 4 層先 commit），想讓 GPU 跟 CPU 編碼重疊，結果短 decode 反而慢約 3%（168 → 163 tok/s）
+  - 剩下的：每 token GPU 約 5.9 ms（matvec 4.1 ms），token 之間約 0.7 ms 是 CPU 同步與取樣。rmsnorm 併進 matvec 要每個 threadgroup 重算一次範數，未做
+- **尚未移植**（`shared/` 裡有、arm64 還沒有）：
+  - `sample_top_p`（temperature 取樣）
+  - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
+  - Q4_0 / Q4_K 模型（`.asmbin` v4）：kernel 已在 M1 完成，loader 還不支援 v4
+  - GGUF 載入
+  - Qwen3.5 專用：`sigmoid_mul`、`scale_f32`、`conv4_step`、`deltanet_head`。Qwen3.5-2B 是主要目標之一，要用到這些
+  - 效能調校：多行並行、prefetch
+  - GPU：decode 剩下的 dispatch 與 CPU 同步開銷（M3.2 後約 169 tok/s）、prefill matmul 調校（目前約 1.4 TFLOPS）、FP16 KV cache（選配，會改變數值）、Q4 kernel
+- **驗證基準的注意事項**：`verify_ref.py` 的 `matvec_q8_f32` 是 Q8_0 權重 × FP32 啟動值，相當於 x86 的 `FAST_Q8=0`，arm64 用 `--exact` 對應它（`_matmul_q8_f32_range`）。預設模式跟 x86 預設一樣是 `FAST_Q8=1`，會把啟動值量化成 Q8_0，所以另寫了 `tests/verify_q8act.py` 當它的參考。`--compare-asm` 只要求 CLI 介面相同，原生的 Mach-O 也能用
+
+選配（研究性質）：Apple AMX 矩陣運算、直接寫 AGX 機器碼、35B MoE。
+
+## 參考
+
+- [`sapotero/llm.asm-macos`](https://github.com/sapotero/llm.asm-macos)：AArch64 + Metal 的移植。它的 kernel 用了 I8MM，M1 上不能跑，可參考 Metal host 的寫法。
+- [`jpr5/llm.asm`](https://github.com/jpr5/llm.asm)：Phase 01 的 AArch64 Linux 版，宣稱與 x86 精確模式的輸出 byte-identical。

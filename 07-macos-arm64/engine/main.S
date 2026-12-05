@@ -1,0 +1,766 @@
+// ============================================================================
+// main.S — llm-asm CLI for macOS arm64 (port of 01-qwen3-inference/main.asm:
+// same flags and stderr protocol, so `scripts/verify_ref.py --compare-asm`
+// drives it unchanged):
+//   llm-asm -m model.asmbin [-p prompt] [-n max_new] [-t threads] [-c ctx]
+//           [--think] [--raw] [--chat] [--exact] [--dump-logits file] [--print-tokens]
+// stdout: generated text.  stderr: timings, PROMPT_TOKENS:/GEN_TOKENS: lines.
+// --dump-logits: the prefill (first generated token) logits, vocab x f32.
+// Greedy decoding (argmax); stops on either EOS id, -n tokens or a full context.
+// --chat: multi-turn REPL on stdin; the KV cache carries over between turns
+// (assistant turns are closed with <|im_end|>\n, as in the x86 engine).
+// Commands: /clear /new /reset, /think /nothink, /quit /exit exit.
+// ============================================================================
+
+#include "engine.h"
+
+#define MAX_TOKENS 65536
+#define LINE_MAX   4096
+
+// g_opt fields
+#define O_MODEL   0
+#define O_PROMPT  8
+#define O_MAXNEW  16
+#define O_THREADS 24
+#define O_CTX     32
+#define O_THINK   40
+#define O_RAW     48
+#define O_DUMP    56
+#define O_PTOKS   64
+#define O_T0      72
+#define O_T1      80
+#define O_T2      88
+#define O_CHAT    96
+#define O_POS     104   // chat position (KV length kept between turns)
+#define O_DUMPH   112   // --dump-hidden: final normed hidden state after prefill (dim f32)
+
+    .text
+
+// Lput_ids(fd, label, ids, n): "label" + comma-separated ids + "\n"
+Lput_ids:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    mov     x19, x0
+    mov     x20, x2
+    mov     x21, x3
+    bl      _put_str
+    mov     x22, #0
+1:  cmp     x22, x21
+    b.hs    3f
+    cbz     x22, 2f
+    mov     x0, x19
+    ADDR    x1, s_comma
+    bl      _put_str
+2:  ldr     w1, [x20, x22, lsl #2]
+    mov     x0, x19
+    bl      _put_u64
+    add     x22, x22, #1
+    b       1b
+3:  mov     x0, x19
+    ADDR    x1, s_nl
+    bl      _put_str
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+// Lput_rate(label, ntok, ns): "label N tok in X ms (Y tok/s)\n" on stderr
+Lput_rate:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    str     d8, [sp, #32]
+    mov     x19, x1
+    mov     x20, x2
+    mov     x1, x0
+    mov     x0, #2
+    bl      _put_str
+    mov     x0, #2
+    mov     x1, x19
+    bl      _put_u64
+    mov     x0, #2
+    ADDR    x1, s_in
+    bl      _put_str
+    ucvtf   d8, x20
+    mov     x9, #16960
+    movk    x9, #15, lsl #16            // 1e6
+    ucvtf   d1, x9
+    fdiv    d0, d8, d1                  // ms
+    mov     x0, #2
+    bl      _put_f2
+    mov     x0, #2
+    ADDR    x1, s_ms
+    bl      _put_str
+    ucvtf   d0, x19
+    mov     x9, #0xCA00
+    movk    x9, #0x3B9A, lsl #16        // 1e9
+    ucvtf   d1, x9
+    fmul    d0, d0, d1
+    fmov    d1, #1.0
+    fmax    d8, d8, d1
+    fdiv    d0, d0, d8                  // tok/s
+    mov     x0, #2
+    bl      _put_f2
+    mov     x0, #2
+    ADDR    x1, s_tps
+    bl      _put_str
+    ldr     d8, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+// Lfwd(tok, pos, want): transformer_forward
+.macro FWD tok, pos, want
+    mov     x0, \tok
+    mov     x1, \pos
+    mov     x2, #\want
+    bl      _transformer_forward
+.endm
+
+// ----------------------------------------------------------------------------
+// Lrun_turn(n_prompt): prefill g_ids[0..n) from g_opt.pos, greedy decode,
+// stats. Chat mode: close the turn with <|im_end|>\n and keep the position.
+// ----------------------------------------------------------------------------
+Lrun_turn:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    ADDR    x28, g_opt
+    GM      x27
+    mov     x25, x0                     // n_prompt
+    ldr     x19, [x28, #O_POS]          // start position
+    ldr     x20, [x27, #M_CTX]
+    // chat: reset when the turn (+64 tokens of room) does not fit
+    cbz     x19, 1f
+    add     x9, x19, x25
+    add     x9, x9, #64
+    cmp     x9, x20
+    b.lo    1f
+    mov     x19, #0
+    mov     x0, #2
+    ADDR    x1, s_ctx_full
+    bl      _put_str
+1:  add     x9, x19, x25
+    cmp     x9, x20
+    b.hs    Lturn_too_long
+    ldr     x9, [x28, #O_PTOKS]
+    cbz     x9, 2f
+    mov     x0, #2
+    ADDR    x1, s_ptoks
+    ADDR    x2, g_ids
+    mov     x3, x25
+    bl      Lput_ids
+2:  // ---- prefill ----
+    bl      _now_ns
+    str     x0, [x28, #O_T0]
+    ADDR    x24, g_ids
+    // --gpu: batched prefill (not with --dump-layers, which needs per-token x)
+    cmp     x25, #1
+    b.ls    31f
+    ADDR    x9, _g_use_gpu
+    ldr     x9, [x9]
+    cbz     x9, 31f
+    ADDR    x9, _g_dump_layers_fd
+    ldr     x9, [x9]
+    cbnz    x9, 31f
+    mov     x0, x24
+    mov     x1, x25
+    mov     x2, x19
+    bl      _gpu_prefill
+    b       32f
+31: mov     x26, #0
+3:  ldr     w0, [x24, x26, lsl #2]
+    add     x1, x19, x26
+    sub     x9, x25, #1
+    cmp     x26, x9
+    cset    x2, eq                      // logits only for the last prompt token
+    bl      _transformer_forward
+    add     x26, x26, #1
+    cmp     x26, x25
+    b.lo    3b
+32: add     x19, x19, x25               // pos = next free position
+    bl      _now_ns
+    str     x0, [x28, #O_T1]
+    ldr     x0, [x28, #O_DUMP]
+    cbz     x0, 4f
+    sub     sp, sp, #16
+    mov     x9, #420                    // 0644, variadic: on the stack (Darwin arm64)
+    str     x9, [sp]
+    mov     x1, #0x601                  // O_WRONLY | O_CREAT | O_TRUNC
+    bl      _open
+    add     sp, sp, #16
+    tbnz    w0, #31, 4f
+    mov     x23, x0
+    ldr     x1, [x27, #M_LOGITS]
+    ldr     x2, [x27, #M_VOCAB]
+    lsl     x2, x2, #2
+    bl      _write
+    mov     x0, x23
+    bl      _close
+4:  ldr     x0, [x28, #O_DUMPH]
+    cbz     x0, 41f
+    sub     sp, sp, #16
+    mov     x9, #420
+    str     x9, [sp]
+    mov     x1, #0x601
+    bl      _open
+    add     sp, sp, #16
+    tbnz    w0, #31, 41f
+    mov     x23, x0
+    ldr     x1, [x27, #M_X]
+    ldr     x2, [x27, #M_DIM]
+    lsl     x2, x2, #2
+    bl      _write
+    mov     x0, x23
+    bl      _close
+41: // ---- greedy decode ----
+    ldr     x0, [x27, #M_LOGITS]
+    ldr     x1, [x27, #M_VOCAB]
+    bl      _argmax_f32
+    mov     x23, x0                     // next token
+    ADDR    x24, g_gen
+    mov     x26, #0                     // generated
+    mov     x21, #0                     // 1 = last token not yet fed
+    ldr     x22, [x28, #O_MAXNEW]
+5:  cmp     x26, x22
+    b.hs    7f
+    ldr     x9, [x27, #M_EOS1]
+    cmp     x23, x9
+    b.eq    7f
+    ldr     x9, [x27, #M_EOS2]
+    cmp     x23, x9
+    b.eq    7f
+    str     w23, [x24, x26, lsl #2]
+    add     x26, x26, #1
+    mov     x0, #1
+    mov     x1, x23
+    bl      _tok_write
+    mov     x21, #1
+    cmp     x26, x22
+    b.hs    7f
+    cmp     x19, x20
+    b.hs    7f
+    FWD     x23, x19, 1
+    add     x19, x19, #1
+    mov     x21, #0
+    ldr     x0, [x27, #M_LOGITS]
+    ldr     x1, [x27, #M_VOCAB]
+    bl      _argmax_f32
+    mov     x23, x0
+    b       5b
+7:  bl      _now_ns
+    str     x0, [x28, #O_T2]
+    mov     x0, #1
+    ADDR    x1, s_nl
+    bl      _put_str
+    // ---- chat: close the assistant turn in the KV cache ----
+    ldr     x9, [x28, #O_CHAT]
+    cbz     x9, 9f
+    cbz     x21, 8f
+    cmp     x19, x20
+    b.hs    8f
+    FWD     x23, x19, 0                 // feed the last generated token
+    add     x19, x19, #1
+8:  ldr     x9, [x28, #O_RAW]
+    cbnz    x9, 81f
+    add     x9, x19, #2
+    cmp     x9, x20
+    b.hs    81f
+    mov     x9, #(TOK_IM_END & 0xFFFF)
+    movk    x9, #(TOK_IM_END >> 16), lsl #16
+    FWD     x9, x19, 0
+    add     x19, x19, #1
+    FWD     #TOK_NL, x19, 0
+    add     x19, x19, #1
+81: str     x19, [x28, #O_POS]
+9:  // ---- stats ----
+    ldr     x9, [x28, #O_PTOKS]
+    cbz     x9, 10f
+    mov     x0, #2
+    ADDR    x1, s_gtoks
+    mov     x2, x24
+    mov     x3, x26
+    bl      Lput_ids
+10: ADDR    x0, s_prefill
+    mov     x1, x25
+    ldr     x9, [x28, #O_T0]
+    ldr     x2, [x28, #O_T1]
+    sub     x2, x2, x9
+    bl      Lput_rate
+    ADDR    x0, s_decode
+    mov     x1, x26
+    ldr     x9, [x28, #O_T1]
+    ldr     x2, [x28, #O_T2]
+    sub     x2, x2, x9
+    bl      Lput_rate
+    ADDR    x9, _g_use_gpu              // --gpu: GPU execution time vs wall time
+    ldr     x9, [x9]
+    cbz     x9, 11f
+    mov     x0, #2
+    ADDR    x1, s_gpubusy
+    bl      _put_str
+    bl      _gpu_busy_ms
+    mov     x0, #2
+    bl      _put_f2
+    mov     x0, #2
+    ADDR    x1, s_gpubusy2
+    bl      _put_str
+    ldr     x9, [x28, #O_T0]
+    ldr     x10, [x28, #O_T2]
+    sub     x9, x10, x9
+    ucvtf   d0, x9
+    mov     x10, #16960
+    movk    x10, #15, lsl #16           // 1e6
+    ucvtf   d1, x10
+    fdiv    d0, d0, d1
+    mov     x0, #2
+    bl      _put_f2
+    mov     x0, #2
+    ADDR    x1, s_gpubusy3
+    bl      _put_str
+11: mov     x0, #0
+    b       Lturn_ret
+Lturn_too_long:
+    mov     x0, #2
+    ADDR    x1, s_err_ctx
+    bl      _put_str
+    mov     x0, #1
+Lturn_ret:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+// Ltokenize(cstr) -> n tokens in g_ids (chat template unless --raw)
+Ltokenize:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    mov     x19, x0
+    bl      _str_len
+    mov     x1, x0
+    mov     x2, #(MAX_TOKENS - 16)
+    cmp     x1, x2
+    csel    x1, x2, x1, hi              // bound the byte count by the id buffer
+    mov     x0, x19
+    ADDR    x20, g_opt
+    ldr     x9, [x20, #O_RAW]
+    cbz     x9, 1f
+    ADDR    x2, g_ids
+    bl      _tok_encode
+    b       2f
+1:  ldr     x2, [x20, #O_THINK]
+    ADDR    x3, g_ids
+    bl      _tok_chat_prompt
+2:  ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    ret
+
+// Lread_line(buf) -> length (without \n), -1 on EOF with nothing read
+Lread_line:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    str     x21, [sp, #32]
+    mov     x19, x0
+    mov     x20, #0
+1:  cmp     x20, #(LINE_MAX - 1)
+    b.hs    3f
+    mov     x0, #0
+    add     x1, x19, x20
+    mov     x2, #1
+    bl      _read
+    cmp     x0, #1
+    b.ne    2f
+    ldrb    w9, [x19, x20]
+    cmp     w9, #10
+    b.eq    3f
+    add     x20, x20, #1
+    b       1b
+2:  cbnz    x20, 3f
+    mov     x0, #-1
+    b       4f
+3:  strb    wzr, [x19, x20]
+    mov     x0, x20
+4:  ldr     x21, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+.macro FLAG str, target
+    mov     x0, x22
+    ADDR    x1, \str
+    bl      _str_eq
+    cbnz    x0, \target
+.endm
+
+.macro LINECMD str, target
+    mov     x0, x23
+    ADDR    x1, \str
+    bl      _str_eq
+    cbnz    x0, \target
+.endm
+
+// next argv value -> x0 (or usage error)
+.macro NEXTARG
+    add     x21, x21, #1
+    cmp     x21, x19
+    b.hs    Lusage_err
+    ldr     x0, [x20, x21, lsl #3]
+.endm
+
+    .globl _main
+    .p2align 2
+_main:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                     // argc
+    mov     x20, x1                     // argv
+    ADDR    x28, g_opt
+
+    mov     x21, #1
+Larg:
+    cmp     x21, x19
+    b.hs    Largs_done
+    ldr     x22, [x20, x21, lsl #3]
+    FLAG    f_m, Lo_m
+    FLAG    f_p, Lo_p
+    FLAG    f_n, Lo_n
+    FLAG    f_t, Lo_t
+    FLAG    f_c, Lo_c
+    FLAG    f_think, Lo_think
+    FLAG    f_raw, Lo_raw
+    FLAG    f_chat, Lo_chat
+    FLAG    f_dump, Lo_dump
+    FLAG    f_ptoks, Lo_ptoks
+    FLAG    f_exact, Lo_exact
+    FLAG    f_gpu, Lo_gpu
+    FLAG    f_dumph, Lo_dumph
+    FLAG    f_dumpl, Lo_dumpl
+    FLAG    f_h, Lusage
+    FLAG    f_help, Lusage
+    b       Lusage_err
+Lo_m:
+    NEXTARG
+    str     x0, [x28, #O_MODEL]
+    b       Larg_next
+Lo_p:
+    NEXTARG
+    str     x0, [x28, #O_PROMPT]
+    b       Larg_next
+Lo_n:
+    NEXTARG
+    bl      _parse_u64
+    str     x0, [x28, #O_MAXNEW]
+    b       Larg_next
+Lo_t:
+    NEXTARG
+    bl      _parse_u64
+    str     x0, [x28, #O_THREADS]
+    b       Larg_next
+Lo_c:
+    NEXTARG
+    bl      _parse_u64
+    str     x0, [x28, #O_CTX]
+    b       Larg_next
+Lo_think:
+    mov     x9, #1
+    str     x9, [x28, #O_THINK]
+    b       Larg_next
+Lo_raw:
+    mov     x9, #1
+    str     x9, [x28, #O_RAW]
+    b       Larg_next
+Lo_chat:
+    mov     x9, #1
+    str     x9, [x28, #O_CHAT]
+    b       Larg_next
+Lo_dump:
+    NEXTARG
+    str     x0, [x28, #O_DUMP]
+    b       Larg_next
+Lo_ptoks:
+    mov     x9, #1
+    str     x9, [x28, #O_PTOKS]
+    b       Larg_next
+Lo_dumph:
+    NEXTARG
+    str     x0, [x28, #O_DUMPH]
+    b       Larg_next
+Lo_dumpl:
+    NEXTARG
+    sub     sp, sp, #16
+    mov     x9, #420
+    str     x9, [sp]
+    mov     x1, #0x601
+    bl      _open
+    add     sp, sp, #16
+    ADDR    x9, _g_dump_layers_fd
+    str     x0, [x9]
+    b       Larg_next
+Lo_gpu:
+    mov     x9, #1
+    ADDR    x10, _g_use_gpu
+    str     x9, [x10]
+    b       Larg_next
+Lo_exact:
+    mov     w9, #1
+    ADDR    x10, _g_exact
+    str     w9, [x10]
+Larg_next:
+    add     x21, x21, #1
+    b       Larg
+
+Largs_done:
+    ldr     x0, [x28, #O_MODEL]
+    cbz     x0, Lusage_err
+    ADDR    x9, _g_use_gpu
+    ldr     x9, [x9]
+    cbz     x9, 1f
+    bl      _gpu_init                   // before model_load: buffers get wrapped
+    cbnz    x0, Lgpu_fail
+1:  ldr     x0, [x28, #O_MODEL]
+    ldr     x1, [x28, #O_CTX]
+    bl      _model_load
+    cbnz    x0, Lload_fail
+    ADDR    x9, _g_use_gpu
+    ldr     x9, [x9]
+    cbz     x9, 2f
+    bl      _gpu_check
+    cbz     x0, 2f
+    mov     x0, #2
+    ADDR    x1, s_err_gpushape
+    bl      _put_str
+    b       Lgpu_fail
+2:
+    ldr     x0, [x28, #O_THREADS]
+    bl      _tp_init
+
+    ldr     x9, [x28, #O_CHAT]
+    cbnz    x9, Lchat
+
+    // ---- single shot ----
+    ldr     x0, [x28, #O_PROMPT]
+    cbnz    x0, 1f
+    ADDR    x0, s_def_prompt
+1:  bl      Ltokenize
+    cbz     x0, Lempty
+    bl      Lrun_turn
+    b       Lmain_ret
+
+    // ---- interactive chat ----
+Lchat:
+    mov     x0, #2
+    ADDR    x1, s_chat_help
+    bl      _put_str
+    ldr     x0, [x28, #O_PROMPT]
+    cbz     x0, Lchat_loop
+    bl      Ltokenize
+    cbz     x0, Lchat_loop
+    bl      Lrun_turn
+Lchat_loop:
+    mov     x0, #2
+    ADDR    x1, s_chat_prompt
+    bl      _put_str
+    ADDR    x0, g_line
+    bl      Lread_line
+    tbnz    x0, #63, Lchat_eof
+    // trim spaces / tabs at both ends
+    ADDR    x23, g_line
+1:  ldrb    w9, [x23]
+    cmp     w9, #' '
+    ccmp    w9, #9, #4, ne
+    b.ne    2f
+    add     x23, x23, #1
+    b       1b
+2:  mov     x0, x23
+    bl      _str_len
+    cbz     x0, Lchat_loop
+    add     x9, x23, x0
+3:  ldrb    w10, [x9, #-1]
+    cmp     w10, #' '
+    ccmp    w10, #9, #4, ne
+    b.ne    4f
+    strb    wzr, [x9, #-1]!
+    cmp     x9, x23
+    b.hi    3b
+4:  ldrb    w9, [x23]
+    cbz     w9, Lchat_loop
+    LINECMD c_quit, Lchat_eof
+    LINECMD c_exit_s, Lchat_eof
+    LINECMD c_exit, Lchat_eof
+    LINECMD c_clear, Lchat_clear
+    LINECMD c_new, Lchat_clear
+    LINECMD c_reset, Lchat_clear
+    LINECMD c_think, Lchat_think
+    LINECMD c_nothink, Lchat_nothink
+    mov     x0, x23
+    bl      Ltokenize
+    cbz     x0, Lchat_loop
+    bl      Lrun_turn
+    b       Lchat_loop
+Lchat_clear:
+    str     xzr, [x28, #O_POS]
+    mov     x0, #2
+    ADDR    x1, s_cleared
+    bl      _put_str
+    GM      x9
+    ldr     x1, [x9, #M_CTX]
+    mov     x0, #2
+    bl      _put_u64
+    mov     x0, #2
+    ADDR    x1, s_close_nl
+    bl      _put_str
+    b       Lchat_loop
+Lchat_think:
+    mov     x9, #1
+    str     x9, [x28, #O_THINK]
+    mov     x0, #2
+    ADDR    x1, s_think_on
+    bl      _put_str
+    b       Lchat_loop
+Lchat_nothink:
+    str     xzr, [x28, #O_THINK]
+    mov     x0, #2
+    ADDR    x1, s_think_off
+    bl      _put_str
+    b       Lchat_loop
+Lchat_eof:
+    mov     w0, #0
+
+Lmain_ret:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
+    ret
+
+Lusage:
+    mov     x0, #1
+    ADDR    x1, s_usage
+    bl      _put_str
+    mov     w0, #0
+    b       Lmain_ret
+Lusage_err:
+    mov     x0, #2
+    ADDR    x1, s_usage
+    bl      _put_str
+    mov     w0, #1
+    b       Lmain_ret
+Lload_fail:
+    neg     x9, x0                      // 1..7
+    sub     x9, x9, #1
+    mov     x10, #6
+    cmp     x9, x10
+    csel    x9, x10, x9, hi
+    ADDR    x10, Lerr_tab
+    ldr     x1, [x10, x9, lsl #3]
+    mov     x0, #2
+    bl      _put_str
+    mov     w0, #2
+    b       Lmain_ret
+Lgpu_fail:
+    mov     w0, #4
+    b       Lmain_ret
+Lempty:
+    mov     x0, #2
+    ADDR    x1, s_err_empty
+    bl      _put_str
+    mov     w0, #3
+    b       Lmain_ret
+
+    .section __TEXT,__cstring
+f_m:        .asciz "-m"
+f_p:        .asciz "-p"
+f_n:        .asciz "-n"
+f_t:        .asciz "-t"
+f_c:        .asciz "-c"
+f_think:    .asciz "--think"
+f_raw:      .asciz "--raw"
+f_chat:     .asciz "--chat"
+f_dump:     .asciz "--dump-logits"
+f_ptoks:    .asciz "--print-tokens"
+f_exact:    .asciz "--exact"
+f_gpu:      .asciz "--gpu"
+s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
+f_dumph:    .asciz "--dump-hidden"
+f_dumpl:    .asciz "--dump-layers"
+f_h:        .asciz "-h"
+f_help:     .asciz "--help"
+c_quit:     .asciz "/quit"
+c_exit_s:   .asciz "/exit"
+c_exit:     .asciz "exit"
+c_clear:    .asciz "/clear"
+c_new:      .asciz "/new"
+c_reset:    .asciz "/reset"
+c_think:    .asciz "/think"
+c_nothink:  .asciz "/nothink"
+s_def_prompt: .asciz "Hello!"
+s_comma:    .asciz ","
+s_nl:       .asciz "\n"
+s_close_nl: .asciz ")\n"
+s_ptoks:    .asciz "PROMPT_TOKENS:"
+s_gtoks:    .asciz "GEN_TOKENS:"
+s_prefill:  .asciz "[llm-asm] prefill: "
+s_decode:   .asciz "[llm-asm] decode : "
+s_in:       .asciz " tok in "
+s_ms:       .asciz " ms ("
+s_tps:      .asciz " tok/s)\n"
+s_gpubusy:  .asciz "[gpu] GPU busy "
+s_gpubusy2: .asciz " ms of "
+s_gpubusy3: .asciz " ms wall (prefill + decode)\n"
+s_chat_help: .asciz "Interactive Multi-Turn Chat (/clear, /think, /nothink, /quit)\n"
+s_chat_prompt: .asciz "\nllm-asm> "
+s_cleared:  .asciz "[chat] history cleared (ctx=0/"
+s_ctx_full: .asciz "[chat] context full, resetting KV-cache\n"
+s_think_on: .asciz "[mode] think=1\n"
+s_think_off: .asciz "[mode] think=0\n"
+s_e1:       .asciz "error: cannot open the model file\n"
+s_e2:       .asciz "error: model file is shorter than its header says (truncated?)\n"
+s_e3:       .asciz "error: not an .asmbin v1/v2 model (bad magic or version)\n"
+s_e4:       .asciz "error: model header has invalid dimensions\n"
+s_e5:       .asciz "error: out of memory (mmap)\n"
+s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, tied Q8_0 embeddings, 2^19 merges (Q4 / v4 not yet)\n"
+s_e7:       .asciz "error: a tensor or tokenizer table in the model header lies outside the file\n"
+s_err_empty: .asciz "error: empty prompt\n"
+s_err_ctx:  .asciz "error: prompt does not fit the context (-c)\n"
+s_usage:
+    .ascii "usage: llm-asm -m model.asmbin [-p prompt] [-n max_new_tokens] [-t threads]\n"
+    .ascii "               [-c ctx_len] [--think] [--raw] [--chat] [--dump-logits file]\n"
+    .ascii "               [--print-tokens] [--exact] [--gpu]\n"
+    .ascii "  -t 0 (default): one thread per performance core\n"
+    .ascii "  --chat  : multi-turn REPL (/clear /think /nothink /quit), KV kept across turns\n"
+    .ascii "  --exact : Q8_0 x FP32 activations (= x86 FAST_Q8=0), for verification\n"
+    .ascii "  --gpu   : run the forward pass on Metal (FP32 activations, same math as --exact)\n"
+    .ascii "  debug   : --dump-hidden file (final normed hidden), --dump-layers file (x per layer)\n"
+    .asciz "Qwen3 .asmbin v1/v2 (Q8_0), greedy decoding, AArch64 NEON (Apple Silicon).\n"
+
+    .section __DATA,__const
+    .p2align 3
+Lerr_tab:
+    .quad   s_e1, s_e2, s_e3, s_e4, s_e5, s_e6, s_e7
+
+    .section __DATA,__data
+    .p2align 3
+g_opt:
+    .quad   0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+
+    .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
+    .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6
+    .zerofill __DATA,__bss,g_line,LINE_MAX,6

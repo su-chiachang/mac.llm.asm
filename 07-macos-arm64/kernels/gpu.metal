@@ -1,0 +1,671 @@
+// gpu.metal — Metal compute kernels for 07-macos-arm64 (M3).
+// Compiled at run time by engine/metal.S (newLibraryWithSource, MTLMathModeSafe),
+// so the binary does not need the downloadable Metal toolchain.
+// Numerics follow the CPU --exact path: Q8_0 weights x FP32 activations.
+#include <metal_stdlib>
+using namespace metal;
+
+// M3 smoke test: out[tid] = tid * 3 + base (n not a multiple of the group width)
+kernel void smoke(device uint *out [[buffer(0)]],
+                  constant uint &base [[buffer(1)]],
+                  constant uint &n [[buffer(2)]],
+                  uint tid [[thread_position_in_grid]])
+{
+    if (tid < n) out[tid] = tid * 3 + base;
+}
+
+// out[r] = sum_b ws_b * sum_j q[r][32b+j] * x[32b+j]
+// Q8_0 row (fp16 scales, .asmbin v2): [K int8][K/32 half], stride K + K/16.
+// K % 64 == 0 (4-byte rows). Each simdgroup does MV_R consecutive rows: lane
+// strides the 32-wide blocks, one simd_sum per row. A threadgroup of nsg
+// simdgroups covers nsg * MV_R rows (host: GPU_MV_SG, GPU_MV_R in gpu.h).
+#define MV_R 2
+
+static inline void mv_rows(device const char *W, uint K, uint M, uint row0,
+                           device const float *x, uint lane, thread float *acc)
+{
+    ulong rb = K + K / 16;
+    device const float4 *xv = (device const float4 *)x;
+    for (uint r = 0; r < MV_R; r++) acc[r] = 0.0f;
+    for (uint b = lane; b < K / 32; b += 32) {
+        float4 xs[8];
+        for (uint j = 0; j < 8; j++) xs[j] = xv[b * 8 + j];
+        for (uint r = 0; r < MV_R; r++) {
+            device const char *p = W + (ulong)min(row0 + r, M - 1) * rb;
+            device const char4 *q = (device const char4 *)(p + b * 32);
+            float d = 0.0f;
+            for (uint j = 0; j < 8; j++) d += dot(float4(q[j]), xs[j]);
+            acc[r] += d * float(((device const half *)(p + K))[b]);
+        }
+    }
+    for (uint r = 0; r < MV_R; r++) acc[r] = simd_sum(acc[r]);
+}
+
+kernel void matvec_q8(device const char  *W   [[buffer(0)]],
+                      device const float *x   [[buffer(1)]],
+                      device float       *out [[buffer(2)]],
+                      constant uint      &K   [[buffer(3)]],
+                      constant uint      &M   [[buffer(4)]],
+                      uint tg   [[threadgroup_position_in_grid]],
+                      uint sg   [[simdgroup_index_in_threadgroup]],
+                      uint nsg  [[simdgroups_per_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg * nsg + sg) * MV_R;
+    if (row0 >= M) return;
+    float acc[MV_R];
+    mv_rows(W, K, M, row0, x, lane, acc);
+    if (lane == 0)
+        for (uint r = 0; r < MV_R && row0 + r < M; r++) out[row0 + r] = acc[r];
+}
+
+// out[r] = out[r] + W x  (residual add fused; same arithmetic as vec_add)
+kernel void matvec_q8_add(device const char  *W   [[buffer(0)]],
+                          device const float *x   [[buffer(1)]],
+                          device float       *out [[buffer(2)]],
+                          constant uint      &K   [[buffer(3)]],
+                          constant uint      &M   [[buffer(4)]],
+                          uint tg   [[threadgroup_position_in_grid]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint nsg  [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg * nsg + sg) * MV_R;
+    if (row0 >= M) return;
+    float acc[MV_R];
+    mv_rows(W, K, M, row0, x, lane, acc);
+    if (lane == 0)
+        for (uint r = 0; r < MV_R && row0 + r < M; r++) out[row0 + r] = out[row0 + r] + acc[r];
+}
+
+// q, k, v projections in one dispatch: threadgroups [0, nq) -> q (Mq rows),
+// [nq, nq+nk) -> k, [nq+nk, nq+2nk) -> v (Mkv rows each); nq, nk = ceil(M / rows per tg)
+kernel void matvec_q8_qkv(device const char  *Wq  [[buffer(0)]],
+                          device const char  *Wk  [[buffer(1)]],
+                          device const char  *Wv  [[buffer(2)]],
+                          device const float *x   [[buffer(3)]],
+                          device float       *oq  [[buffer(4)]],
+                          device float       *ok  [[buffer(5)]],
+                          device float       *ov  [[buffer(6)]],
+                          constant uint      &K   [[buffer(7)]],
+                          constant uint      &Mq  [[buffer(8)]],
+                          constant uint      &Mkv [[buffer(9)]],
+                          uint tg   [[threadgroup_position_in_grid]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint nsg  [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    uint rpt = nsg * MV_R;
+    uint nq = (Mq + rpt - 1) / rpt, nk = (Mkv + rpt - 1) / rpt;
+    device const char *W = Wq;
+    device float *out = oq;
+    uint M = Mq;
+    if (tg >= nq + nk)  { tg -= nq + nk; W = Wv; out = ov; M = Mkv; }
+    else if (tg >= nq) { tg -= nq;      W = Wk; out = ok; M = Mkv; }
+    uint row0 = (tg * nsg + sg) * MV_R;
+    if (row0 >= M) return;
+    float acc[MV_R];
+    mv_rows(W, K, M, row0, x, lane, acc);
+    if (lane == 0)
+        for (uint r = 0; r < MV_R && row0 + r < M; r++) out[row0 + r] = acc[r];
+}
+
+// g = silu(g) * u, overflow-free form of the x86 / NumPy reference
+static inline float silu_mul_f(float x, float u)
+{
+    float e = precise::exp(-fabs(x));
+    float num = x < 0.0f ? e : 1.0f;
+    return (x * num) / (1.0f + e) * u;
+}
+
+// out[r] = silu(Wg x)[r] * (Wu x)[r]  (gate, up and silu_mul in one dispatch)
+kernel void matvec_q8_glu(device const char  *Wg  [[buffer(0)]],
+                          device const char  *Wu  [[buffer(1)]],
+                          device const float *x   [[buffer(2)]],
+                          device float       *out [[buffer(3)]],
+                          constant uint      &K   [[buffer(4)]],
+                          constant uint      &M   [[buffer(5)]],
+                          uint tg   [[threadgroup_position_in_grid]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint nsg  [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    uint row0 = (tg * nsg + sg) * MV_R;
+    if (row0 >= M) return;
+    float g[MV_R], u[MV_R];
+    mv_rows(Wg, K, M, row0, x, lane, g);
+    mv_rows(Wu, K, M, row0, x, lane, u);
+    if (lane == 0)
+        for (uint r = 0; r < MV_R && row0 + r < M; r++) out[row0 + r] = silu_mul_f(g[r], u[r]);
+}
+
+// ---------------------------------------------------------------------------
+// Decoder ops (one token). Same formulas and op order as scripts/verify_ref.py
+// and the CPU path (engine/forward.S).
+// ---------------------------------------------------------------------------
+
+// x[i] = q[i] * s[i/32]   (one embedding row, fp16 scales)
+kernel void embed_q8(device const char *row [[buffer(0)]],
+                     device float      *x   [[buffer(1)]],
+                     constant uint     &K   [[buffer(2)]],
+                     uint i [[thread_position_in_grid]])
+{
+    if (i >= K) return;
+    device const half *s = (device const half *)(row + K);
+    x[i] = float(row[i]) * float(s[i / 32]);
+}
+
+// threadgroup-wide reductions (<= 32 simdgroups); every thread gets the result
+static float tg_sum(float v, threadgroup float *buf, uint sg, uint lane, uint nsg)
+{
+    v = simd_sum(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) buf[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = lane < nsg ? buf[lane] : 0.0f;
+    return simd_sum(v);
+}
+
+static float tg_max(float v, threadgroup float *buf, uint sg, uint lane, uint nsg)
+{
+    v = simd_max(v);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) buf[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = lane < nsg ? buf[lane] : -INFINITY;
+    return simd_max(v);
+}
+
+// out_r = x_r * (1 / sqrt(mean(x_r^2) + eps)) * w, one threadgroup per row r
+// (rows of n floats; in place allowed). Final/layer norms: 1 row; QK-norm: 1 row per head.
+kernel void rmsnorm(device const float *x   [[buffer(0)]],
+                    device float       *out [[buffer(1)]],
+                    device const float *w   [[buffer(2)]],
+                    constant uint      &n   [[buffer(3)]],
+                    constant float     &eps [[buffer(4)]],
+                    uint row  [[threadgroup_position_in_grid]],
+                    uint t    [[thread_position_in_threadgroup]],
+                    uint nt   [[threads_per_threadgroup]],
+                    uint sg   [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float buf[32];
+    device const float *xr = x + (ulong)row * n;
+    device float *o = out + (ulong)row * n;
+    float ss = 0.0f;
+    for (uint i = t; i < n; i += nt) ss += xr[i] * xr[i];
+    ss = tg_sum(ss, buf, sg, lane, (nt + 31) / 32);
+    float inv = 1.0f / precise::sqrt(ss / float(n) + eps);
+    for (uint i = t; i < n; i += nt) o[i] = xr[i] * inv * w[i];
+}
+
+// Decode: QK-norm + RoPE for every q and k head, and the KV cache store, in one
+// dispatch. Threadgroup h < nh: q head h, normed and rotated in place. h >= nh:
+// kv head h - nh, normed and rotated K and raw V go straight to kc/vc at pos.
+// Same formulas as rmsnorm (strided sum of squares, tg_sum) + rope + kv_store;
+// 128 threads (host), hd <= 256.
+kernel void qk_head(device float       *q   [[buffer(0)]],
+                    device const float *k   [[buffer(1)]],
+                    device const float *v   [[buffer(2)]],
+                    device const float *wq  [[buffer(3)]],
+                    device const float *wk  [[buffer(4)]],
+                    device const float *c   [[buffer(5)]],
+                    device const float *s   [[buffer(6)]],
+                    device float       *kc  [[buffer(7)]],
+                    device float       *vc  [[buffer(8)]],
+                    constant uint      &hd  [[buffer(9)]],
+                    constant uint      &ctx [[buffer(10)]],
+                    constant uint      &pos [[buffer(11)]],
+                    constant uint      &nh  [[buffer(12)]],
+                    constant float     &eps [[buffer(13)]],
+                    uint h    [[threadgroup_position_in_grid]],
+                    uint t    [[thread_position_in_threadgroup]],
+                    uint nt   [[threads_per_threadgroup]],
+                    uint sg   [[simdgroup_index_in_threadgroup]],
+                    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float buf[32];
+    threadgroup float tmp[256];
+    bool isq = h < nh;
+    uint kh = h - nh;
+    device const float *xr = isq ? q + (ulong)h * hd : k + (ulong)kh * hd;
+    device const float *w = isq ? wq : wk;
+    float ss = 0.0f;
+    for (uint i = t; i < hd; i += nt) ss += xr[i] * xr[i];
+    ss = tg_sum(ss, buf, sg, lane, (nt + 31) / 32);
+    float inv = 1.0f / precise::sqrt(ss / float(hd) + eps);
+    for (uint i = t; i < hd; i += nt) tmp[i] = xr[i] * inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong off = ((ulong)kh * ctx + pos) * hd;
+    device float *o = isq ? q + (ulong)h * hd : kc + off;
+    uint half_ = hd / 2;
+    for (uint i = t; i < half_; i += nt) {
+        float x1 = tmp[i], x2 = tmp[i + half_];
+        o[i]         = fma(-x2, s[i], x1 * c[i]);
+        o[i + half_] = fma(x1, s[i], x2 * c[i]);
+    }
+    if (!isq)
+        for (uint i = t; i < hd; i += nt) vc[off + i] = v[(ulong)kh * hd + i];
+}
+
+// GQA attention, split along t (flash-decoding) and batched over tokens.
+// Threadgroup (kvh, p, b), 256 threads: token b sits at position pos0 + b and
+// attends to t = 0..n-1, n = pos0 + b + 1; part p covers t in
+// [p*plen, min((p+1)*plen, n)). All `group` query heads of kv head kvh are done
+// in one pass over K/V (h = kvh*group + g). Online softmax over tiles of AT
+// positions; writes the unnormalised partial {acc[hd], m, l} per (b, h, p):
+//   s[t] = dot(q_h, K[t]) * scale, m = max s, l = sum exp(s - m),
+//   acc = sum exp(s - m) V[t]
+// attn_merge combines the parts in order p = 0..np-1 (no atomics: bit-stable).
+// np == 1: the part is the whole row, so acc / l goes straight to out (row
+// stride qstr) and the host skips attn_merge.
+// Limits (gpu_check): group <= 8, group*hd <= 2048, hd <= 256.
+#define AT 64
+kernel void attn_part(device const float *q     [[buffer(0)]],
+                      device const float *kc    [[buffer(1)]],
+                      device const float *vc    [[buffer(2)]],
+                      device float       *part  [[buffer(3)]],
+                      constant uint      &hd    [[buffer(4)]],
+                      constant uint      &ctx   [[buffer(5)]],
+                      constant uint      &pos0  [[buffer(6)]],
+                      constant uint      &group [[buffer(7)]],
+                      constant float     &scale [[buffer(8)]],
+                      constant uint      &plen  [[buffer(9)]],
+                      constant uint      &qstr  [[buffer(10)]],
+                      device float       *out   [[buffer(11)]],
+                      uint3 tg   [[threadgroup_position_in_grid]],
+                      uint3 ntg  [[threadgroups_per_grid]],
+                      uint t     [[thread_index_in_threadgroup]],
+                      uint sg    [[simdgroup_index_in_threadgroup]],
+                      uint lane  [[thread_index_in_simdgroup]])
+{
+    threadgroup float qs[2048];
+    threadgroup float s[8 * AT];
+    threadgroup float corr[8];
+    threadgroup float lsum[8];
+    const uint NT = 256, NSG = 8;
+    uint kvh = tg.x, p = tg.y, b = tg.z, nh = ntg.x * group, np = ntg.y;
+    uint n = pos0 + b + 1, j0 = p * plen, j1 = min(j0 + plen, n);
+    uint G = group, GH = G * hd;
+    device const float *qb = q + (ulong)b * qstr + kvh * GH;
+    device const float *K = kc + (ulong)kvh * ctx * hd;
+    device const float *V = vc + (ulong)kvh * ctx * hd;
+    for (uint i = t; i < GH; i += NT) qs[i] = qb[i];
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY, l = 0.0f;          // valid in simdgroup g < G
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint jt = j0; jt < j1; jt += AT) {
+        uint nt = min((uint)AT, j1 - jt);
+        // scores: one simdgroup per position, all G heads per K row
+        for (uint jj = sg; jj < nt; jj += NSG) {
+            device const float *kr = K + (ulong)(jt + jj) * hd;
+            float d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (uint i = lane; i < hd; i += 32) {
+                float kv = kr[i];
+                for (uint g = 0; g < G; g++) d[g] += qs[g * hd + i] * kv;
+            }
+            for (uint g = 0; g < G; g++) {
+                float v = simd_sum(d[g]);
+                if (lane == 0) s[g * AT + jj] = v * scale;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // online softmax, simdgroup g owns head g
+        if (sg < G) {
+            float tm = -INFINITY;
+            for (uint jj = lane; jj < nt; jj += 32) tm = max(tm, s[sg * AT + jj]);
+            tm = simd_max(tm);
+            float mn = max(m, tm), ts = 0.0f;
+            for (uint jj = lane; jj < nt; jj += 32) {
+                float e = precise::exp(s[sg * AT + jj] - mn);
+                s[sg * AT + jj] = e;
+                ts += e;
+            }
+            ts = simd_sum(ts);
+            float c = precise::exp(m - mn);  // 0 on the first tile (m = -inf)
+            l = l * c + ts;
+            m = mn;
+            if (lane == 0) corr[sg] = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // acc[o] = acc[o] * corr + sum_j e[j] V[j][i], o = g*hd + i
+        for (uint r = 0, o = t; o < GH; r++, o += NT) {
+            uint g = o / hd, i = o - g * hd;
+            float a = acc[r] * corr[g];
+            device const float *vr = V + (ulong)jt * hd + i;
+            for (uint jj = 0; jj < nt; jj++) a += s[g * AT + jj] * vr[(ulong)jj * hd];
+            acc[r] = a;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (np == 1) {
+        if (sg < G && lane == 0) lsum[sg] = l;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0, o = t; o < GH; r++, o += NT)
+            out[(ulong)b * qstr + kvh * GH + o] = acc[r] / lsum[o / hd];
+        return;
+    }
+    // part layout: [(b*nh + h)*np + p][hd + 2]
+    for (uint r = 0, o = t; o < GH; r++, o += NT) {
+        uint g = o / hd, i = o - g * hd;
+        part[((ulong)(b * nh + kvh * G + g) * np + p) * (hd + 2) + i] = acc[r];
+    }
+    if (sg < G && lane == 0) {
+        device float *pp = part + ((ulong)(b * nh + kvh * G + sg) * np + p) * (hd + 2) + hd;
+        pp[0] = m;
+        pp[1] = l;
+    }
+}
+
+// Prefill attention (B > 1): same partials as attn_part, flash-attention style.
+// Threadgroup (kvh, p, qb), NS simdgroups (32*NS threads), 8*NS query rows
+// R = tb*G + g (tokens b0+tb, QT = 8*NS/G tokens per block); simdgroup sg owns
+// rows 8sg..8sg+7. Per tile of FT = 32 positions, K then V is staged in
+// threadgroup memory once for all rows; S = Q K^T and O += P V use
+// simdgroup_float8x8 (FP32). Row R attends to t < pos0 + b + 1 (causal).
+// Specialised on head_dim (HD = 64, 128) so Q/O stay in registers; threadgroup
+// rows are padded (+4 floats) against bank conflicts. Host: (8*NS) % group == 0.
+#define FT 32
+#define SP (FT + 4)
+#define NS 8
+template <uint HD>
+kernel void attn_prefill(device const float *q     [[buffer(0)]],
+                         device const float *kc    [[buffer(1)]],
+                         device const float *vc    [[buffer(2)]],
+                         device float       *part  [[buffer(3)]],
+                         constant uint      &hd_   [[buffer(4)]],
+                         constant uint      &ctx   [[buffer(5)]],
+                         constant uint      &pos0  [[buffer(6)]],
+                         constant uint      &group [[buffer(7)]],
+                         constant float     &scale [[buffer(8)]],
+                         constant uint      &plen  [[buffer(9)]],
+                         constant uint      &qstr  [[buffer(10)]],
+                         constant uint      &B     [[buffer(11)]],
+                         uint3 tg   [[threadgroup_position_in_grid]],
+                         uint3 ntg  [[threadgroups_per_grid]],
+                         uint t     [[thread_index_in_threadgroup]],
+                         uint sg    [[simdgroup_index_in_threadgroup]],
+                         uint lane  [[thread_index_in_simdgroup]])
+{
+    constexpr uint HP = HD + 4, ND = HD / 8, NR = 8 * NS, NT = 32 * NS;
+    threadgroup float KV[32 * HP];          // Q / O staging (32 rows at a time), K / V tile
+    threadgroup float Ss[NR * SP];          // scores -> probabilities, [row][pos]
+    threadgroup float Dg[NS * 64];          // diag(corr) per simdgroup
+    uint kvh = tg.x, p = tg.y, G = group, QT = NR / G;
+    uint nh = ntg.x * G, np = ntg.y;
+    uint b0 = tg.z * QT, bend = min(b0 + QT, B);
+    uint j0 = p * plen, jend = min(j0 + plen, pos0 + bend);
+    device const float *K = kc + (ulong)kvh * ctx * HD;
+    device const float *V = vc + (ulong)kvh * ctx * HD;
+    for (uint e = lane; e < 64; e += 32) Dg[sg * 64 + e] = 0.0f;
+    simdgroup_float8x8 Q[ND], O[ND];
+    for (uint k = 0; k < ND; k++) O[k] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint hf = 0; hf < NR / 32; hf++) {  // Q rows 32hf..32hf+31
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = t; e < 32 * HD; e += NT) {
+            uint r = 32 * hf + e / HD, d = e % HD, tb = r / G, g = r - tb * G;
+            KV[(e / HD) * HP + d] = b0 + tb < B ? q[(ulong)(b0 + tb) * qstr + (kvh * G + g) * HD + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg / 4 == hf)
+            for (uint k = 0; k < ND; k++) simdgroup_load(Q[k], KV + (sg % 4) * 8 * HP + k * 8, HP);
+    }
+    float m[8], l[8];
+    uint nr[8];
+    for (uint r = 0; r < 8; r++) {
+        uint b = b0 + (sg * 8 + r) / G;
+        m[r] = -INFINITY;
+        l[r] = 0.0f;
+        nr[r] = b < B ? pos0 + b + 1 : 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint jt = j0; jt < jend; jt += FT) {
+        uint nt = min((uint)FT, jend - jt);
+        for (uint e = t; e < FT * HD / 4; e += NT) {
+            uint r = e / (HD / 4), d = (e % (HD / 4)) * 4;
+            float4 v = r < nt ? *(device const float4 *)(K + (ulong)(jt + r) * HD + d) : float4(0.0f);
+            *(threadgroup float4 *)(KV + r * HP + d) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = 0; c < FT / 8; c++) {
+            simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f), Kt;
+            for (uint k = 0; k < ND; k++) {
+                simdgroup_load(Kt, KV + c * 8 * HP + k * 8, HP, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(S, Q[k], Kt, S);
+            }
+            simdgroup_store(S, Ss + sg * 8 * SP + c * 8, SP);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = 0; r < 8; r++) {
+            uint R = sg * 8 + r;
+            bool ok = lane < nt && jt + lane < nr[r];
+            float v = ok ? Ss[R * SP + lane] * scale : -INFINITY;
+            float mn = max(m[r], simd_max(v));
+            float e = ok ? precise::exp(v - mn) : 0.0f;
+            float c = mn == -INFINITY ? 1.0f : precise::exp(m[r] - mn);
+            l[r] = l[r] * c + simd_sum(e);
+            m[r] = mn;
+            Ss[R * SP + lane] = e;
+            if (lane == 0) Dg[sg * 64 + r * 9] = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_float8x8 D;
+        simdgroup_load(D, Dg + sg * 64, 8);
+        for (uint k = 0; k < ND; k++) {
+            simdgroup_float8x8 o = O[k];
+            simdgroup_multiply(O[k], D, o);
+        }
+        for (uint e = t; e < FT * HD / 4; e += NT) {
+            uint r = e / (HD / 4), d = (e % (HD / 4)) * 4;
+            float4 v = r < nt ? *(device const float4 *)(V + (ulong)(jt + r) * HD + d) : float4(0.0f);
+            *(threadgroup float4 *)(KV + r * HP + d) = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kb = 0; kb < FT / 8; kb++) {
+            simdgroup_float8x8 P, Vb;
+            simdgroup_load(P, Ss + sg * 8 * SP + kb * 8, SP);
+            for (uint k = 0; k < ND; k++) {
+                simdgroup_load(Vb, KV + kb * 8 * HP + k * 8, HP);
+                simdgroup_multiply_accumulate(O[k], P, Vb, O[k]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint hf = 0; hf < NR / 32; hf++) {  // O rows 32hf..32hf+31
+        if (sg / 4 == hf) {
+            for (uint k = 0; k < ND; k++) simdgroup_store(O[k], KV + (sg % 4) * 8 * HP + k * 8, HP);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = lane; e < 8 * HD; e += 32) {
+                uint r = e / HD, d = e % HD, R = sg * 8 + r, tb = R / G, b = b0 + tb;
+                if (b < B)
+                    part[((ulong)(b * nh + kvh * G + R - tb * G) * np + p) * (HD + 2) + d] =
+                        KV[((sg % 4) * 8 + r) * HP + d];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 8; r++) {
+        uint R = sg * 8 + r, tb = R / G, b = b0 + tb;
+        if (lane == 0 && b < B) {
+            device float *pp = part + ((ulong)(b * nh + kvh * G + R - tb * G) * np + p) * (HD + 2) + HD;
+            pp[0] = m[r];
+            pp[1] = l[r];
+        }
+    }
+}
+#define ATTN_PREFILL(hd) \
+    template [[host_name("attn_prefill_" #hd)]] kernel void attn_prefill<hd>( \
+        device const float *, device const float *, device const float *, device float *, \
+        constant uint &, constant uint &, constant uint &, constant uint &, constant float &, \
+        constant uint &, constant uint &, constant uint &, uint3, uint3, uint, uint, uint);
+ATTN_PREFILL(128)
+ATTN_PREFILL(64)
+
+// out[b*qstr + h*hd + i] = sum_p acc_p[i] e^(m_p - M) / sum_p l_p e^(m_p - M)
+// threadgroup (h, b), hd threads; part 0 is never empty so M is finite.
+kernel void attn_merge(device const float *part [[buffer(0)]],
+                       device float       *out  [[buffer(1)]],
+                       constant uint      &hd   [[buffer(2)]],
+                       constant uint      &np   [[buffer(3)]],
+                       constant uint      &qstr [[buffer(4)]],
+                       uint2 tg   [[threadgroup_position_in_grid]],
+                       uint2 ntg  [[threadgroups_per_grid]],
+                       uint i     [[thread_index_in_threadgroup]])
+{
+    uint h = tg.x, b = tg.y, nh = ntg.x;
+    device const float *pp = part + (ulong)(b * nh + h) * np * (hd + 2);
+    float M = -INFINITY;
+    for (uint p = 0; p < np; p++) M = max(M, pp[p * (hd + 2) + hd]);
+    float a = 0.0f, l = 0.0f;
+    for (uint p = 0; p < np; p++) {
+        device const float *x = pp + p * (hd + 2);
+        float e = precise::exp(x[hd] - M);
+        a += x[i] * e;
+        l += x[hd + 1] * e;
+    }
+    out[(ulong)b * qstr + h * hd + i] = a / l;
+}
+
+// ---------------------------------------------------------------------------
+// Batched prefill (B tokens at positions pos0 .. pos0+B-1)
+// ---------------------------------------------------------------------------
+
+// out[b][r] = sum_k W[r][k] x[b][k]   (Q8_0 rows, fp16 scales; x, out row-major)
+// Threadgroup tile: 64 rows x 32 tokens, 128 threads = 4 simdgroups, each
+// 16 rows x 32 tokens = 4 x 2 simdgroup_float8x8 accumulators. K steps by one
+// Q8_0 block (32): the block is dequantised (q * s) into threadgroup memory.
+// FP32 throughout. Rows >= M and tokens >= B are zero-filled / not stored.
+// Grid: (ceil(M/64), ceil(B/32)). K % 32 == 0.
+kernel void matmul_q8(device const char  *W   [[buffer(0)]],
+                      device const float *x   [[buffer(1)]],
+                      device float       *out [[buffer(2)]],
+                      constant uint      &K   [[buffer(3)]],
+                      constant uint      &M   [[buffer(4)]],
+                      constant uint      &B   [[buffer(5)]],
+                      uint2 tg   [[threadgroup_position_in_grid]],
+                      uint t     [[thread_index_in_threadgroup]],
+                      uint sg    [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float Ws[64 * 32];          // [row][k]
+    threadgroup float Xs[32 * 32];          // [token][k]
+    threadgroup float Cs[32 * 64];          // [token][row] staging for the store
+    uint r0 = tg.x * 64, b0 = tg.y * 32;
+    ulong rs = K + K / 16;
+    // loaders: W row wr = t/2, 16 k's from wk; x token xb = t/4, 8 k's from xk
+    uint wr = t / 2, wk = (t % 2) * 16, xb = t / 4, xk = (t % 4) * 8;
+    bool wok = r0 + wr < M, xok = b0 + xb < B;
+    device const char *wrow = W + (ulong)(wok ? r0 + wr : 0) * rs;
+    device const half *wsc = (device const half *)(wrow + K);
+    device const float *xrow = x + (ulong)(xok ? b0 + xb : 0) * K;
+    simdgroup_float8x8 acc[4][2];
+    for (uint i = 0; i < 4; i++)
+        for (uint j = 0; j < 2; j++) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint k0 = 0; k0 < K; k0 += 32) {
+        float sc = wok ? float(wsc[k0 / 32]) : 0.0f;
+        device const char4 *q4 = (device const char4 *)(wrow + k0 + wk);
+        for (uint u = 0; u < 4; u++) {
+            float4 w = float4(q4[u]) * sc;
+            uint o = wr * 32 + wk + u * 4;
+            Ws[o] = w.x; Ws[o + 1] = w.y; Ws[o + 2] = w.z; Ws[o + 3] = w.w;
+        }
+        device const float4 *x4 = (device const float4 *)(xrow + k0 + xk);
+        for (uint u = 0; u < 2; u++) {
+            float4 v = xok ? x4[u] : float4(0.0f);
+            uint o = xb * 32 + xk + u * 4;
+            Xs[o] = v.x; Xs[o + 1] = v.y; Xs[o + 2] = v.z; Xs[o + 3] = v.w;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 a[4], bm[2];
+            for (uint i = 0; i < 4; i++) simdgroup_load(a[i], Xs + i * 8 * 32 + kk, 32);
+            for (uint j = 0; j < 2; j++)
+                simdgroup_load(bm[j], Ws + (sg * 16 + j * 8) * 32 + kk, 32, ulong2(0, 0), true);
+            for (uint i = 0; i < 4; i++)
+                for (uint j = 0; j < 2; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0; i < 4; i++)
+        for (uint j = 0; j < 2; j++) simdgroup_store(acc[i][j], Cs + i * 8 * 64 + sg * 16 + j * 8, 64);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = t; e < 32 * 64; e += 128) {
+        uint bb = e / 64, rr = e % 64;
+        if (b0 + bb < B && r0 + rr < M) out[(ulong)(b0 + bb) * M + r0 + rr] = Cs[e];
+    }
+}
+
+// x[b][i] = emb[ids[b]][i]  (Q8_0 rows, fp16 scales, row stride rs bytes)
+// grid (ceil(K/256), B) x 256
+kernel void embed_q8_b(device const char *emb [[buffer(0)]],
+                       device const uint *ids [[buffer(1)]],
+                       device float      *x   [[buffer(2)]],
+                       constant uint     &K   [[buffer(3)]],
+                       constant uint     &rs  [[buffer(4)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint t   [[thread_index_in_threadgroup]])
+{
+    uint i = tg.x * 256 + t, b = tg.y;
+    if (i >= K) return;
+    device const char *row = emb + (ulong)ids[b] * rs;
+    device const half *s = (device const half *)(row + K);
+    x[(ulong)b * K + i] = float(row[i]) * float(s[i / 32]);
+}
+
+// split-half RoPE, token b uses cos/sin row b (hd/2 each); v rows of `str`
+// floats, `n` = heads * hd/2 pairs per token. grid (ceil(n/64), B) x 64
+kernel void rope_b(device float       *v   [[buffer(0)]],
+                   device const float *c   [[buffer(1)]],
+                   device const float *s   [[buffer(2)]],
+                   constant uint      &hd  [[buffer(3)]],
+                   constant uint      &n   [[buffer(4)]],
+                   constant uint      &str [[buffer(5)]],
+                   uint2 tg [[threadgroup_position_in_grid]],
+                   uint t   [[thread_index_in_threadgroup]])
+{
+    uint id = tg.x * 64 + t, b = tg.y;
+    if (id >= n) return;
+    uint half_ = hd / 2, h = id / half_, i = id % half_;
+    device float *p = v + (ulong)b * str + h * hd;
+    device const float *cb = c + b * half_, *sb = s + b * half_;
+    float x1 = p[i], x2 = p[i + half_];
+    p[i]         = fma(-x2, sb[i], x1 * cb[i]);
+    p[i + half_] = fma(x1, sb[i], x2 * cb[i]);
+}
+
+// cache[h][pos0+b][i] = k/v[b][h*hd + i]; grid (ceil(n/128), B) x 128, n = kv_dim
+kernel void kv_store_b(device const float *k    [[buffer(0)]],
+                       device const float *v    [[buffer(1)]],
+                       device float       *kc   [[buffer(2)]],
+                       device float       *vc   [[buffer(3)]],
+                       constant uint      &hd   [[buffer(4)]],
+                       constant uint      &ctx  [[buffer(5)]],
+                       constant uint      &pos0 [[buffer(6)]],
+                       constant uint      &n    [[buffer(7)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint t   [[thread_index_in_threadgroup]])
+{
+    uint id = tg.x * 128 + t, b = tg.y;
+    if (id >= n) return;
+    uint h = id / hd, i = id % hd;
+    ulong off = ((ulong)h * ctx + pos0 + b) * hd + i;
+    kc[off] = k[(ulong)b * n + id];
+    vc[off] = v[(ulong)b * n + id];
+}
+
+// x += y
+kernel void vec_add(device float       *x [[buffer(0)]],
+                    device const float *y [[buffer(1)]],
+                    constant uint      &n [[buffer(2)]],
+                    uint i [[thread_position_in_grid]])
+{
+    if (i < n) x[i] += y[i];
+}
+
+// g = silu(g) * u (batched prefill)
+kernel void silu_mul(device float       *g [[buffer(0)]],
+                     device const float *u [[buffer(1)]],
+                     constant uint      &n [[buffer(2)]],
+                     uint i [[thread_position_in_grid]])
+{
+    if (i < n) g[i] = silu_mul_f(g[i], u[i]);
+}

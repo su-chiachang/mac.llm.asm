@@ -1,0 +1,91 @@
+# 07-macos-arm64 — native AArch64 (Apple Silicon) port of llm.asm
+# Toolchain: Xcode Command Line Tools clang (integrated assembler).
+# Links libSystem, plus Metal / Foundation / libobjc for the GPU path (M3);
+# the MSL source is embedded (.incbin) and compiled at run time.
+
+CC      := clang
+ARCH    := -arch arm64 -march=armv8.2-a+dotprod+fp16
+ASFLAGS := $(ARCH) -Ikernels
+BUILD   := build
+REPO    := ..
+PY      := $(if $(wildcard $(REPO)/.venv/bin/python3),$(REPO)/.venv/bin/python3,python3)
+
+KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o
+
+ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
+           $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
+GPULIBS := -framework Metal -framework Foundation -lobjc
+
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu verify clean
+all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/%.o: kernels/%.S kernels/macros.h | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD)/%.o: engine/%.S engine/engine.h kernels/macros.h | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD)/metal.o: engine/gpu.h kernels/gpu.metal
+$(BUILD)/forward_gpu.o: engine/gpu.h
+
+$(BUILD)/llm-asm: $(ENGINE) $(KERNELS)
+	$(CC) $(ARCH) $^ $(GPULIBS) -o $@
+
+$(BUILD)/test_gpu: $(BUILD)/test_gpu.o $(BUILD)/metal.o $(BUILD)/io.o $(KERNELS)
+	$(CC) $(ARCH) $^ $(GPULIBS) -o $@
+$(BUILD)/test_gpu.o: engine/gpu.h engine/engine.h
+
+$(BUILD)/test_%.o: tests/test_%.S kernels/macros.h | $(BUILD)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD)/test_%: $(BUILD)/test_%.o $(KERNELS)
+	$(CC) $(ARCH) $^ -o $@
+
+test: test-math test-q4 test-q8 test-ops test-gpu
+test-math: $(BUILD)/test_math
+	$(PY) $(REPO)/scripts/test_math.py $(BUILD)/test_math
+
+test-q4: $(BUILD)/test_q4
+	$(PY) $(REPO)/scripts/test_q4.py --bin $(BUILD)/test_q4
+
+# Q8_0 x Q8_0 (default fast path) at real Qwen3 shapes, K up to 16384
+test-q8: $(BUILD)/test_q4
+	$(PY) tests/test_q8_shapes.py $(BUILD)/test_q4
+
+# Metal kernels vs the NEON --exact kernels and NumPy (M3)
+test-gpu: $(BUILD)/test_gpu
+	$(PY) tests/test_gpu.py $(BUILD)/test_gpu
+
+test-ops: $(BUILD)/test_ops
+	$(PY) tests/test_ops.py $(BUILD)/test_ops
+
+# End-to-end checks against the NumPy references (need MODEL, default Qwen3-0.6B Q8_0):
+#  1. --exact (Q8_0 x FP32) vs scripts/verify_ref.py: cos ~1.0, every greedy token equal
+#  2. default (Q8_0 x Q8_0) vs tests/verify_q8act.py: top-5 equal, cos > 0.999
+#  3. --gpu (Metal, FP32 activations) vs scripts/verify_ref.py: every greedy token equal
+#  4. --gpu vs CPU --exact on long prompts / generations / --chat (batched prefill,
+#     attention part boundaries): logits cos >= 0.99999, every token equal
+MODEL   ?= $(REPO)/models/qwen3-0.6b-q8_0.asmbin
+THREADS ?= 0
+verify: $(BUILD)/llm-asm
+	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact
+	chmod +x $(BUILD)/llm-asm-exact
+	cd $(REPO) && $(abspath $(PY)) scripts/verify_ref.py --model $(abspath $(MODEL)) --max-tokens 64 \
+	    --threads $(THREADS) --compare-asm $(abspath $(BUILD)/llm-asm-exact) | tee $(abspath $(BUILD))/verify_exact.txt
+	grep -q 'greedy_match     : True' $(BUILD)/verify_exact.txt
+	cd $(REPO) && $(abspath $(PY)) 07-macos-arm64/tests/verify_q8act.py $(abspath $(BUILD)/llm-asm) \
+	    --model $(abspath $(MODEL)) --max-tokens 64 --threads $(THREADS)
+	printf '#!/bin/sh\nexec "%s" --gpu "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-gpu
+	chmod +x $(BUILD)/llm-asm-gpu
+	cd $(REPO) && $(abspath $(PY)) scripts/verify_ref.py --model $(abspath $(MODEL)) --max-tokens 64 \
+	    --compare-asm $(abspath $(BUILD)/llm-asm-gpu) | tee $(abspath $(BUILD))/verify_gpu.txt
+	grep -q 'greedy_match     : True' $(BUILD)/verify_gpu.txt
+	$(PY) tests/compare_gpu_cpu.py $(BUILD)/llm-asm --model $(MODEL)
+
+.PRECIOUS: $(BUILD)/%.o
+
+clean:
+	rm -rf $(BUILD)

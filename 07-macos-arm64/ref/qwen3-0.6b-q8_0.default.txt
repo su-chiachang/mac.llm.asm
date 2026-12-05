@@ -1,0 +1,8 @@
+Prompt (25 tokens): 'Explain how a CPU cache works in 3 concise sentences.'
+Prompt IDs: [151644, 872, 198, 840, 20772, 1246, 264, 13940, 6500, 4278, 304, 220, 18, 63594, 22870, 13, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]
+
+[Python .asmbin Q8_0 ref] (18.4s, 32 tokens):
+  top5 ids   : [32, 785, 16, 12, 31615]
+  top5 logits: [25.9168, 24.9683, 24.3802, 21.354, 17.9408]
+  gen ids    : [32, 13940, 6500, 374, 264, 2613, 3311, 315, 4938, 1483, 311, 3553, 13814, 24758, 821, 323, 11221, 13, 1084, 25271, 279, 1184, 369, 803, 4938, 553, 27572, 821, 429, 374, 24758, 1549]
+  decoded    : 'A CPU cache is a small amount of memory used to store frequently accessed data and instructions. It reduces the need for more memory by storing data that is accessed again'
