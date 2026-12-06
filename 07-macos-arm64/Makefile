@@ -12,11 +12,11 @@ PY      := $(if $(wildcard $(REPO)/.venv/bin/python3),$(REPO)/.venv/bin/python3,
 
 KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o
 
-ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
+ENGINE  := $(BUILD)/model.o $(BUILD)/gguf.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
      $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
      $(BUILD)/test_sample
@@ -131,6 +131,28 @@ verify-q4: $(BUILD)/llm-asm $(Q4_VARIANTS:%=$(Q4DIR)/%.asmbin)
 	    --prompt "$$P" --max-tokens 32; done
 	$(PY) tests/test_q4_loader.py $(BUILD)/llm-asm --q4 $(Q4DIR)/q4_0.asmbin \
 	    --q4emb $(Q4DIR)/q4_0_emb.asmbin --q8 $(MODEL)
+
+# M5.5 GGUF direct loading: an official Qwen/Qwen3-*-GGUF Q8_0 file (GGUF), its
+# reference conversion (tests/gguf_to_asmbin.py) and the HF export of the same
+# model (MODEL): engine image byte-identical to the reference, GGUF runs ==
+# reference .asmbin runs in every mode, tokenizer == exporter's, refusals; then
+# the whole `make verify` on the reference image (= what -m X.gguf runs).
+GGUF    ?= $(REPO)/models/gguf/Qwen3-0.6B-Q8_0.gguf
+GGUFREF := $(BUILD)/gguf/$(basename $(notdir $(GGUF))).asmbin
+$(GGUFREF): $(GGUF) tests/gguf_to_asmbin.py
+	mkdir -p $(dir $@)
+	$(PY) tests/gguf_to_asmbin.py $(GGUF) $@
+# Round trip for what the 0.6B GGUF lacks (untied output.weight; Qwen3-4B row
+# strides with padding between matrices): the verify-synth fixtures written as
+# GGUF (tests/asmbin_to_gguf.py) must load back byte-identical to the exporter's
+# own .asmbin, and run like it (CPU and --gpu).
+verify-gguf: $(BUILD)/llm-asm $(GGUFREF) $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
+	$(PY) tests/test_gguf.py $(BUILD)/llm-asm --gguf $(GGUF) --ref $(GGUFREF) --asmbin $(MODEL)
+	set -e; for m in u256 q4x2; do echo "== round trip $$m"; \
+	  $(PY) tests/asmbin_to_gguf.py $(SYNTH)/$$m.asmbin $(BUILD)/gguf/$$m.gguf; \
+	  $(PY) tests/test_gguf.py $(BUILD)/llm-asm --gguf $(BUILD)/gguf/$$m.gguf --ref $(SYNTH)/$$m.asmbin \
+	    --no-refusals; done
+	$(MAKE) verify MODEL=$(GGUFREF)
 
 verify-synth: $(BUILD)/llm-asm $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
 	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact

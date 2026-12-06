@@ -13,6 +13,10 @@
 //                         embedding with an untied head)
 // v4 rules follow shared/transformer.asm model_init / model_check (x86).
 //                    | -7 a tensor or tokenizer table lies outside the file
+//                    | -8 GGUF that gguf.S does not convert (see there)
+// A GGUF file (magic "GGUF") is first converted by _gguf_image into the
+// .asmbin v2 image that tests/gguf_to_asmbin.py writes; that image (an
+// anonymous mapping) then replaces the file mapping in M_MM / M_SIZE.
 // Weights are mmap'd read-only and used in place. Activation buffers and the
 // KV cache are anonymous mappings (zero, committed lazily as they are touched).
 // libSystem only: open / lseek / mmap / close (Darwin syscall numbers are not ABI).
@@ -29,6 +33,8 @@
 
 // Lanon(bytes x0) -> x0 ptr or 0. Clobbers caller-saved regs (libSystem call).
 // --gpu: the block is also wrapped as an MTLBuffer (16 KiB pages, no copy).
+    .globl _model_anon
+_model_anon:                            // also used by gguf.S for the image
 Lanon:
     stp     x29, x30, [sp, #-32]!
     mov     x29, sp
@@ -107,7 +113,29 @@ FUNC(model_load)
     bl      _close
     cmn     x22, #1
     b.eq    Lload_oom
+    // GGUF (M5.5): convert to an in-memory .asmbin v2 image (gguf.S), drop the
+    // file mapping, and load the image as if it had been read from disk.
+    ldr     w9, [x22]
+    mov     w10, #0x4747                // "GGUF"
+    movk    w10, #0x4655, lsl #16
+    cmp     w9, w10
+    b.ne    2f
+    mov     x0, x22
+    mov     x1, x21
+    bl      _gguf_image
+    mov     x23, x0
+    mov     x24, x1
+    mov     x0, x22
+    mov     x1, x21
+    bl      _munmap
+    mov     x0, x23
+    tbnz    x0, #63, Lload_ret          // -2 / -3 / -4 / -5 / -7 / -8
+    mov     x22, x23
+    mov     x21, x24
     str     x22, [x19, #M_MM]
+    str     x21, [x19, #M_SIZE]
+    b       1f                          // the image is an Lanon block: already wrapped for --gpu
+2:  str     x22, [x19, #M_MM]
     str     x21, [x19, #M_SIZE]
     ADDR    x9, _g_use_gpu              // --gpu: weights as one no-copy MTLBuffer
     ldr     x9, [x9]

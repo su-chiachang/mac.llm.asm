@@ -4,7 +4,8 @@
 // drives it unchanged):
 //   llm-asm -m model.asmbin [-p prompt] [-n max_new] [-t threads] [-c ctx]
 //           [--think] [--raw] [--chat] [--exact] [--dump-logits file] [--print-tokens]
-//           [--temp f] [--topp f] [--seed n]
+//           [--temp f] [--topp f] [--seed n] [--no-batch] [--write-asmbin file]
+// -m also takes an official Qwen3 Q8_0 GGUF (converted in memory by gguf.S).
 // stdout: generated text.  stderr: timings, PROMPT_TOKENS:/GEN_TOKENS: lines.
 // --dump-logits: the prefill (first generated token) logits, vocab x f32.
 // Greedy (argmax) when --temp <= 0 (default), else temperature + top-p sampling
@@ -40,6 +41,7 @@
 #define O_TOPP    128   // f32 --topp
 #define O_RNG     136   // u64 xorshift64* state (--seed, never 0)
 #define O_NOBATCH 144   // --no-batch: CPU prefill token by token
+#define O_SAVE    152   // --write-asmbin: write the loaded model image (GGUF -> .asmbin v2) and exit
 #define PROBS_MAX 262144 // sampling scratch (floats), >= vocab
 
     .text
@@ -586,6 +588,7 @@ Larg:
     FLAG    f_topp, Lo_topp
     FLAG    f_seed, Lo_seed
     FLAG    f_nobatch, Lo_nobatch
+    FLAG    f_save, Lo_save
     FLAG    f_h, Lusage
     FLAG    f_help, Lusage
     b       Lusage_err
@@ -668,6 +671,10 @@ Lo_nobatch:
     mov     x9, #1
     str     x9, [x28, #O_NOBATCH]
     b       Larg_next
+Lo_save:
+    NEXTARG
+    str     x0, [x28, #O_SAVE]
+    b       Larg_next
 Lo_gpu:
     mov     x9, #1
     ADDR    x10, _g_use_gpu
@@ -693,6 +700,8 @@ Largs_done:
     ldr     x1, [x28, #O_CTX]
     bl      _model_load
     cbnz    x0, Lload_fail
+    ldr     x0, [x28, #O_SAVE]
+    cbnz    x0, Lsave
     GM      x9
     ldr     x9, [x9, #M_VOCAB]
     mov     x10, #PROBS_MAX
@@ -846,10 +855,47 @@ Lvocab_big:
     bl      _put_str
     mov     w0, #2
     b       Lmain_ret
+// --write-asmbin FILE: the model image as loaded (for a GGUF: the converted
+// .asmbin v2, byte-identical to tests/gguf_to_asmbin.py), then exit 0
+Lsave:
+    sub     sp, sp, #16
+    mov     x9, #420                    // 0644
+    str     x9, [sp]
+    mov     x1, #0x601                  // O_WRONLY | O_CREAT | O_TRUNC
+    bl      _open
+    add     sp, sp, #16
+    tbnz    w0, #31, Lsave_err
+    mov     x23, x0
+    GM      x9
+    ldr     x24, [x9, #M_MM]
+    ldr     x25, [x9, #M_SIZE]
+1:  cbz     x25, 2f
+    mov     x0, x23
+    mov     x1, x24
+    mov     x2, #(1 << 30)              // write() takes at most INT_MAX bytes
+    cmp     x25, x2
+    csel    x2, x25, x2, lo
+    bl      _write
+    cmp     x0, #0
+    b.le    Lsave_err
+    add     x24, x24, x0
+    sub     x25, x25, x0
+    b       1b
+2:  mov     x0, x23
+    bl      _close
+    cbnz    w0, Lsave_err
+    mov     w0, #0
+    b       Lmain_ret
+Lsave_err:
+    mov     x0, #2
+    ADDR    x1, s_err_save
+    bl      _put_str
+    mov     w0, #2
+    b       Lmain_ret
 Lload_fail:
-    neg     x9, x0                      // 1..7
+    neg     x9, x0                      // 1..8
     sub     x9, x9, #1
-    mov     x10, #6
+    mov     x10, #7
     cmp     x9, x10
     csel    x9, x10, x9, hi
     ADDR    x10, Lerr_tab
@@ -889,6 +935,8 @@ f_temp:     .asciz "--temp"
 f_topp:     .asciz "--topp"
 f_seed:     .asciz "--seed"
 f_nobatch:  .asciz "--no-batch"
+f_save:     .asciz "--write-asmbin"
+s_err_save: .asciz "error: cannot write the --write-asmbin file\n"
 s_err_vocab: .asciz "error: vocabulary larger than the sampling buffer\n"
 f_h:        .asciz "-h"
 f_help:     .asciz "--help"
@@ -922,15 +970,16 @@ s_think_on: .asciz "[mode] think=1\n"
 s_think_off: .asciz "[mode] think=0\n"
 s_e1:       .asciz "error: cannot open the model file\n"
 s_e2:       .asciz "error: model file is shorter than its header says (truncated?)\n"
-s_e3:       .asciz "error: not an .asmbin v1/v2/v4 model (bad magic or version)\n"
+s_e3:       .asciz "error: not an .asmbin v1/v2/v4 or GGUF v2/v3 model (bad magic or version)\n"
 s_e4:       .asciz "error: model header has invalid dimensions\n"
 s_e5:       .asciz "error: out of memory (mmap)\n"
 s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 or Q4_0 / Q4_K (v4) weights, 2^19 merges\n"
 s_e7:       .asciz "error: a tensor or tokenizer table in the model header lies outside the file\n"
+s_e8:       .asciz "error: unsupported GGUF: needs qwen3, Q8_0 weights, F32 norms and a byte-level BPE (gpt2) tokenizer\n"
 s_err_empty: .asciz "error: empty prompt\n"
 s_err_ctx:  .asciz "error: prompt does not fit the context (-c)\n"
 s_usage:
-    .ascii "usage: llm-asm -m model.asmbin [-p prompt] [-n max_new_tokens] [-t threads]\n"
+    .ascii "usage: llm-asm -m model.asmbin|model.gguf [-p prompt] [-n max_new_tokens] [-t threads]\n"
     .ascii "               [-c ctx_len] [--think] [--raw] [--chat] [--dump-logits file]\n"
     .ascii "               [--print-tokens] [--exact] [--gpu] [--temp f] [--topp f] [--seed n]\n"
     .ascii "  -t 0 (default): one thread per performance core\n"
@@ -940,13 +989,14 @@ s_usage:
     .ascii "  --temp  : temperature, 0 = greedy (default 0); --topp: top-p (default 0.95);\n"
     .ascii "            --seed: sampling PRNG seed (default 42)\n"
     .ascii "  --no-batch: CPU prefill token by token (default: batches of 32, same results)\n"
+    .ascii "  --write-asmbin file: save the loaded model as .asmbin and exit (GGUF -> .asmbin v2)\n"
     .ascii "  debug   : --dump-hidden file (final normed hidden), --dump-layers file (x per layer)\n"
-    .asciz "Qwen3 .asmbin v1/v2 (Q8_0), greedy or top-p sampling, AArch64 NEON (Apple Silicon).\n"
+    .asciz "Qwen3 .asmbin v1/v2 (Q8_0) / v4 (Q4_0, Q4_K) or Qwen3 Q8_0 GGUF, greedy or top-p sampling, AArch64 NEON + Metal.\n"
 
     .section __DATA,__const
     .p2align 3
 Lerr_tab:
-    .quad   s_e1, s_e2, s_e3, s_e4, s_e5, s_e6, s_e7
+    .quad   s_e1, s_e2, s_e3, s_e4, s_e5, s_e6, s_e7, s_e8
 
     .section __DATA,__data
     .p2align 3
@@ -956,6 +1006,7 @@ g_opt:
     .long   0x3F733333, 0               // O_TOPP: 0.95f
     .quad   42                          // O_RNG: --seed default
     .quad   0                           // O_NOBATCH
+    .quad   0                           // O_SAVE
 
     .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6

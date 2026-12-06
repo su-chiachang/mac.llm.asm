@@ -36,7 +36,7 @@
 | M2 | Phase 01 原生 CLI：GGUF/`.asmbin` 載入、執行緒池、tokenizer、聊天迴圈、GQA attention | 提示詞 token ID 與參考完全相同；第一個 token 的 logits 餘弦相似度 ≥ 0.9999，top-10 相同；greedy 輸出前 N 個 token 一致。若要求逐 token 完全一致，需另做 FP32 啟動值的 Q8_0 kernel（見下方說明） |
 | M3 | Metal 路徑：先跑煙霧 kernel（`out[tid] = tid*3 + base`），再做最小解碼集 | GPU 與 CPU 的 logits 一致，argmax 相同 |
 | M4 | 移植 `00-engine/runtime`（HTTP/JSON/scheduler）與 Phase 03 訓練器 | `test_server.py`、`test_reference.py`、`verify_train_ref.py` 通過 |
-| M5 | 在 macOS 上直接跑 Qwen3 全系列：取樣、0.6B/1.7B/4B/8B、Q4、GGUF 直接載入、CPU 批次 prefill、接上 HTTP server | 每個尺寸 `verify_ref.py --compare-asm`（`--exact`）greedy 全部一致；`--gpu` 與 CPU `--exact` token 一致；同一模型的 GGUF 與 `.asmbin` 輸出相同；`asm-llm-server --engine` 用真模型回答 |
+| M5 | 在 macOS 上直接跑 Qwen3 全系列：取樣、0.6B/1.7B/4B/8B、Q4、GGUF 直接載入、CPU 批次 prefill、接上 HTTP server | 每個尺寸 `verify_ref.py --compare-asm`（`--exact`）greedy 全部一致；`--gpu` 與 CPU `--exact` token 一致；GGUF 載入後的映像與參考轉換器逐位元相同、跑出的 logits 與 token 也相同（ggml 與我們的匯出器量化捨入不同，所以跟 HF 匯出的 `.asmbin` 只差在約 0.8% 的 Q8 code 差 1）；`asm-llm-server --engine` 用真模型回答 |
 | M6 | Qwen3.5（Gated DeltaNet + gated attention 混合架構）：先 CPU、再 Metal；延伸到 35B-A3B MoE | Qwen3.5-2B 對 `scripts/qwen35/ref_numpy.py` / `golden_2b.json` greedy 一致；Metal 與 CPU token 一致 |
 
 ## 與 llm.asm 對照（2026-12-06）
@@ -51,7 +51,7 @@
 | Q4_0 / Q4_K（`.asmbin` v4） | 01 | 完成：CPU（M5.3a，同 x86 只有預設 Q8 啟動值模式）與 Metal（M5.3b，Q4 × FP32） | M5 |
 | temperature / top-p 取樣 | 01 `--temp/--topp/--seed` | 完成（M5.1） | M5 |
 | CPU 批次 prefill | 01 | 完成（M5.4） | M5 |
-| GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | 無 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
+| GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | Q8_0 完成（M5.5）；Q4_K_M（混 Q6_K）未做 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
 | OpenAI 相容 HTTP 服務 | server + 外部 adapter | server 已移植（M4），沒有接真引擎的 adapter | M5 |
 | Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | 無 | M6 |
 | Qwen3.5 / Qwen4 35B-A3B MoE | 00-engine（SM86 SASS） | 無 | M6 延伸（Q4_K_M 約 20.5 GiB，32 GB 統一記憶體勉強放得下） |
@@ -227,9 +227,18 @@ M5 的順序：
   - 驗證 `make verify-q4`：6 種 0.6B Q4 檔 `--gpu` 全部 token 一致（cos 0.99999989–1.0000003），約 300 token 的 prompt（跨 GPU prefill chunk）也一致；`--dump-layers`（逐 token、非 pipeline，走 `embed_q4_0`）與 pipeline decode 的 token 相同。`--temp 0.01` 在 Q4_0 embedding 檔偏離 greedy 是正常取樣：那一步 " Often" 與 " often" 在參考裡只差 0.0078，temp 0.01 下後者的機率是前者的 46%
   - Q8 不變：舊 build（worktree）與新 build 在 Q8 0.6B `--gpu`、212 token prompt + 100 token 的 logits 與 token 逐位元相同；`make test`、`make verify`、`make verify-synth` 全部通過
   - 速度（M1 Pro，`--gpu`）：decode 0.6B Q8 175 → Q4_0 189 / Q4_K 183 tok/s，1.7B Q8 76 → Q4_0 91 tok/s；572 token prefill 0.6B 1452 → 1561 tok/s、1.7B 646 → 696 tok/s。0.6B 的 GPU decode 受 kernel 啟動開銷限制（M3.5），CPU Q4（205 tok/s）反而比較快
+- **M5.5 GGUF 直接載入**（2026-12-06）：`-m` 可以直接給官方 `Qwen/Qwen3-*-GGUF` 的 Q8_0 檔。`model.S` 看到 magic `GGUF` 就交給新的 `engine/gguf.S`：把 GGUF 一次轉成記憶體裡的 `.asmbin` v2 映像（匿名 mapping，`--gpu` 時照樣包成 MTLBuffer），放掉檔案 mapping，再走原本的 header 路徑，所以 loader 檢查、CPU/Metal forward 全部不動
+  - 解析：GGUF v2/v3，每次讀取都檢查邊界；metadata 取 `general.architecture`（要 `qwen3`）、`qwen3.*` 的 7 個整數與 eps、rope base、`general.alignment`、`tokenizer.ggml.{model,tokens,token_type,merges}`（model 要 `gpt2`）；巢狀陣列拒絕。張量名稱 `token_embd` / `output_norm` / `output` / `blk.N.{attn_norm, attn_q_norm, attn_k_norm, ffn_norm, attn_q, attn_k, attn_v, attn_output, ffn_gate, ffn_up, ffn_down}`，維度、型別（矩陣 Q8_0、norm F32）與範圍逐一檢查；有 `output.weight` 就當 untied LM head
+  - 重排：GGUF Q8_0 block（fp16 d + 32 個 int8，34 byte）→ 每列 `[K int8][K/32 fp16]`；layer 內的位置、64 byte 對齊、fused q|k|v 與 gate|up 不可有 padding，全部照 `export_weights.py`；max_seq_len = min(4096, context_length)，同匯出器預設
+  - tokenizer：NORMAL token 用 GPT-2 `bytes_to_unicode` 反解成原始 byte，CONTROL / USER_DEFINED 保留 UTF-8，其他（267 個 `[PAD…]` UNUSED）為空；merge `"a b"` 經暫時的 FNV-1a 字串雜湊查出 a、b、a+b 的 id，照 rank 順序插入 2^19 格的表，所以跟 Python 一格一格相同
+  - 參考：`tests/gguf_to_asmbin.py`（自己寫的 GGUF 讀取器，不依賴 `gguf` 套件），同時也是獨立的轉換工具；CLI 加 `--write-asmbin FILE`（把載入後的映像寫出就結束，也能拿來一次轉檔）
+  - 驗證 `make verify-gguf`（Qwen3-0.6B-Q8_0.gguf）：引擎映像與參考轉換器逐位元相同（643,469,504 B）；GGUF 與參考 `.asmbin` 在預設、`--exact`、`--no-batch`、`--gpu` 下兩個 prompt（含中文、emoji、tab）的 logits 與 token 逐位元相同；tokenizer 區塊（9,973,824 B）與 header 跟 HF 匯出的 `.asmbin` 完全相同；embedding 的 scale 100% 相同、code 99.16% 相同、其餘差 1（ggml 用 `x·(1/d_f32)`，匯出器用 `x·(1/fp16(d))`）；14 個竄改案例（版本、架構、tokenizer、張量型別/名稱/維度/offset、維度值、非 byte-level token、兩種截斷）各給對應錯誤；接著對映像跑整套 `make verify`：`--exact` 64/64、`--gpu` 64/64、GPU==CPU、批次 prefill 逐位元相同。GGUF 權重與 HF BF16 比對 cos ≈ 0.99995（沒有 Q/K 重排）
+  - 來回測試（官方 0.6B 沒有的情況）：`tests/asmbin_to_gguf.py` 把 verify-synth 的合成檔寫回 GGUF（張量反序放、tokenizer 從檔案自己的表重建），u256（untied `output.weight`）與 q4x2（Qwen3-4B 維度，row stride 只是 32 的倍數、矩陣之間有 padding）載入後與 `export_weights.py` 原檔逐位元相同，參考轉換器也一樣；CPU 與 `--gpu` 輸出相同
+  - 轉換時間約 0.15 秒（0.6B），之後 decode 速度與 `.asmbin` 相同
+  - 限制：GGUF 的 max_seq_len 固定是 min(4096, context_length)，`-c` 超過 4096 會被截到 4096（`.asmbin` 可以重新匯出時用 `--max-seq-len`）
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
   - Q4 的 CPU 批次 prefill（目前 Q4 prefill 逐 token）；Metal Q4 matvec 調校（目前每個 lane 讀 32 byte 只用一半）
-  - GGUF 載入
+  - GGUF 的 Q4_K_M / Q6_K（官方 4B/8B 的 Q4_K_M 混用 Q6_K，而且各層型別不一致）；4B/8B 的官方 Q8_0 GGUF 未實測
   - Qwen3.5 專用：`sigmoid_mul`、`scale_f32`、`conv4_step`、`deltanet_head`。Qwen3.5-2B 是主要目標之一，要用到這些
   - 效能調校：多行並行、prefetch
   - GPU：decode 剩下的小 kernel 開銷（M3.5 後約 187 tok/s）、prefill attention 的其餘部分（softmax 仍約占一半；QK 用轉置載入 K）、FP16 KV cache（選配，會改變數值）、Q4 kernel
