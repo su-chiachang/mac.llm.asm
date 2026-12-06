@@ -52,7 +52,7 @@
 #define M_HTMASK    104
 #define M_FP16      112
 #define M_TOK       120   // ptr: tokenizer section
-#define M_EMB       128   // ptr: embedding (tied LM head)
+#define M_EMB       128   // ptr: embedding
 #define M_LAYERS    136   // ptr: layer 0
 #define M_LSTRIDE   144
 #define M_FNORM     152   // ptr: final norm
@@ -112,6 +112,7 @@
 #define M_BSIN      544   // [B][head_dim/2]
 #define M_BIDS      552   // [B] u32 token ids
 #define M_TOKS      560   // --gpu: 4 u32 token slots, pipelined decode (pos & 3)
+#define M_HEAD      568   // ptr: LM head (= M_EMB when tied; Qwen3-8B: untied), row stride M_EMB_RS
 #define M_SIZEOF    640
 
 // GPU attention split (kernels/gpu.metal attn_part / attn_merge)
@@ -124,6 +125,7 @@
 #define GPU_AT_DEC  16    // part length granularity, decode (one token)
 #endif
 #define GPU_BMAX    128   // tokens per batched-prefill chunk
+#define CPU_PB      32    // CPU batched-prefill chunk (= x86 PREFILL_BATCH; kernels/matmul.S)
 #define GPU_PF_NS   8     // attn_prefill simdgroups per threadgroup (= NS in gpu.metal)
 
 // Qwen3 chat template token ids

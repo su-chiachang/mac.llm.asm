@@ -39,6 +39,7 @@
 #define O_TEMP    120   // f32 --temp (0 = greedy)
 #define O_TOPP    128   // f32 --topp
 #define O_RNG     136   // u64 xorshift64* state (--seed, never 0)
+#define O_NOBATCH 144   // --no-batch: CPU prefill token by token
 #define PROBS_MAX 262144 // sampling scratch (floats), >= vocab
 
     .text
@@ -195,7 +196,36 @@ Lrun_turn:
     mov     x2, x19
     bl      _gpu_prefill
     b       32f
-31: mov     x26, #0
+31: // CPU batched prefill (default Q8 mode): chunks of CPU_PB tokens, bit-identical
+    // to the per-token loop below (not --exact, --dump-layers, --no-batch, Q4)
+    cmp     x25, #1
+    b.ls    33f
+    ldr     x9, [x28, #O_NOBATCH]
+    cbnz    x9, 33f
+    ADDR    x9, _g_exact
+    ldr     w9, [x9]
+    cbnz    w9, 33f
+    ADDR    x9, _g_dump_layers_fd
+    ldr     x9, [x9]
+    cbnz    x9, 33f
+    ADDR    x9, _g_wq4
+    ldr     w9, [x9]
+    cbnz    w9, 33f
+    mov     x26, #0                     // tokens done
+34: sub     x2, x25, x26
+    mov     x9, #CPU_PB
+    cmp     x2, x9
+    csel    x2, x9, x2, hi              // chunk = min(left, CPU_PB)
+    add     x0, x24, x26, lsl #2
+    add     x1, x19, x26
+    add     x26, x26, x2
+    cmp     x26, x25
+    cset    x3, eq                      // logits for the last chunk only
+    bl      _transformer_forward_batch
+    cmp     x26, x25
+    b.lo    34b
+    b       32f
+33: mov     x26, #0
 3:  ldr     w0, [x24, x26, lsl #2]
     add     x1, x19, x26
     sub     x9, x25, #1
@@ -553,6 +583,7 @@ Larg:
     FLAG    f_temp, Lo_temp
     FLAG    f_topp, Lo_topp
     FLAG    f_seed, Lo_seed
+    FLAG    f_nobatch, Lo_nobatch
     FLAG    f_h, Lusage
     FLAG    f_help, Lusage
     b       Lusage_err
@@ -630,6 +661,10 @@ Lo_seed:
     cmp     x0, #0
     csinc   x0, x0, xzr, ne             // xorshift64* state must be non-zero
     str     x0, [x28, #O_RNG]
+    b       Larg_next
+Lo_nobatch:
+    mov     x9, #1
+    str     x9, [x28, #O_NOBATCH]
     b       Larg_next
 Lo_gpu:
     mov     x9, #1
@@ -834,6 +869,7 @@ f_dumpl:    .asciz "--dump-layers"
 f_temp:     .asciz "--temp"
 f_topp:     .asciz "--topp"
 f_seed:     .asciz "--seed"
+f_nobatch:  .asciz "--no-batch"
 s_err_vocab: .asciz "error: vocabulary larger than the sampling buffer\n"
 f_h:        .asciz "-h"
 f_help:     .asciz "--help"
@@ -870,7 +906,7 @@ s_e2:       .asciz "error: model file is shorter than its header says (truncated
 s_e3:       .asciz "error: not an .asmbin v1/v2 model (bad magic or version)\n"
 s_e4:       .asciz "error: model header has invalid dimensions\n"
 s_e5:       .asciz "error: out of memory (mmap)\n"
-s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, tied Q8_0 embeddings, 2^19 merges (Q4 / v4 not yet)\n"
+s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 weights, 2^19 merges (Q4 / v4 not yet)\n"
 s_e7:       .asciz "error: a tensor or tokenizer table in the model header lies outside the file\n"
 s_err_empty: .asciz "error: empty prompt\n"
 s_err_ctx:  .asciz "error: prompt does not fit the context (-c)\n"
@@ -884,6 +920,7 @@ s_usage:
     .ascii "  --gpu   : run the forward pass on Metal (FP32 activations, same math as --exact)\n"
     .ascii "  --temp  : temperature, 0 = greedy (default 0); --topp: top-p (default 0.95);\n"
     .ascii "            --seed: sampling PRNG seed (default 42)\n"
+    .ascii "  --no-batch: CPU prefill token by token (default: batches of 32, same results)\n"
     .ascii "  debug   : --dump-hidden file (final normed hidden), --dump-layers file (x per layer)\n"
     .asciz "Qwen3 .asmbin v1/v2 (Q8_0), greedy or top-p sampling, AArch64 NEON (Apple Silicon).\n"
 
@@ -899,6 +936,7 @@ g_opt:
     .long   0, 0                        // O_TEMP: 0.0f = greedy
     .long   0x3F733333, 0               // O_TOPP: 0.95f
     .quad   42                          // O_RNG: --seed default
+    .quad   0                           // O_NOBATCH
 
     .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6

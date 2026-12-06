@@ -16,7 +16,7 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
      $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
      $(BUILD)/test_sample
@@ -74,6 +74,7 @@ test-sample: $(BUILD)/test_sample
 #  3. --gpu (Metal, FP32 activations) vs scripts/verify_ref.py: every greedy token equal
 #  4. --gpu vs CPU --exact on long prompts / generations / --chat (batched prefill,
 #     attention part boundaries): logits cos >= 0.99999, every token equal
+#  5. CPU batched prefill vs --no-batch: logits / hidden / tokens byte-identical
 MODEL   ?= $(REPO)/models/qwen3-0.6b-q8_0.asmbin
 THREADS ?= 0
 verify: $(BUILD)/llm-asm
@@ -90,8 +91,27 @@ verify: $(BUILD)/llm-asm
 	    --compare-asm $(abspath $(BUILD)/llm-asm-gpu) | tee $(abspath $(BUILD))/verify_gpu.txt
 	grep -q 'greedy_match     : True' $(BUILD)/verify_gpu.txt
 	$(PY) tests/compare_gpu_cpu.py $(BUILD)/llm-asm --model $(MODEL)
+	$(PY) tests/compare_prefill.py $(BUILD)/llm-asm --model $(MODEL)
 
-.PRECIOUS: $(BUILD)/%.o
+# M5.2 without real weights: fabricated checkpoints (random weights, real vocab)
+#  untied lm_head (Qwen3-8B style): tests/verify_ref_untied.py vs --exact / --gpu
+#  Qwen3-4B dims (unaligned 32-byte row strides): verify_ref.py vs --exact / --gpu
+#  both: GPU == CPU --exact (compare_gpu_cpu.py)
+SYNTH := $(BUILD)/synth
+$(SYNTH)/%.asmbin: tests/make_synth.py
+	mkdir -p $(SYNTH)
+	$(PY) tests/make_synth.py --out $(SYNTH)/$*-hf --shape $* $(if $(filter u256,$*),--untied)
+	$(PY) $(REPO)/scripts/export_weights.py --model-dir $(SYNTH)/$*-hf --out $@
+verify-synth: $(BUILD)/llm-asm $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
+	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact
+	printf '#!/bin/sh\nexec "%s" --gpu "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-gpu
+	chmod +x $(BUILD)/llm-asm-exact $(BUILD)/llm-asm-gpu
+	set -e; for m in u256 q4x2; do for b in exact gpu; do \
+	  $(PY) tests/verify_ref_untied.py --model $(SYNTH)/$$m.asmbin --max-tokens 32 \
+	    --compare-asm $(abspath $(BUILD))/llm-asm-$$b | tee $(SYNTH)/$$m-$$b.txt; \
+	  grep -q 'greedy_match     : True (32/32' $(SYNTH)/$$m-$$b.txt; done; \
+	  $(PY) tests/compare_gpu_cpu.py $(BUILD)/llm-asm --model $(SYNTH)/$$m.asmbin; done
+
 
 # M4: 00-engine/runtime/scheduler (paged KV, radix cache, batching, speculative
 # verification) as an AArch64 dylib; the original ctypes reference suite runs

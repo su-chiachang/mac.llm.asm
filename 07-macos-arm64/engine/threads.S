@@ -5,6 +5,7 @@
 //   _tp_init(u64 n)            n = 0: performance cores (hw.perflevel0.physicalcpu)
 //   _par_matmul(W, out, K, rows)   rows split evenly over n threads
 //   _par_attn(layer, pos)          query heads split evenly over n threads
+//   _par_bmatmul(W, out, K, rows)  batched prefill matmul, rows split evenly
 //
 // Dispatch: the main thread writes the job, bumps tp_gen (store-release) and
 // runs share 0 itself; worker i (1..n-1) runs share i and adds 1 to tp_done.
@@ -20,6 +21,7 @@
 #define SPIN_MAX    200000
 #define JOB_MATMUL  0
 #define JOB_ATTN    1
+#define JOB_BMM     2   // batched prefill matmul (_matmul_q8_0_batch_range)
 
 // tp_state fields (separate cache lines for the hot counters)
 #define T_N        0
@@ -110,7 +112,15 @@ Lshare:
     mul     x5, x9, x10
     udiv    x5, x5, x20
     ldr     x0, [x19, #T_W]
-    ADDR    x9, _q8_xf
+    ldr     x9, [x19, #T_KIND]
+    cbz     x9, 3f
+    ldr     x1, [x19, #T_OUT]           // JOB_BMM: (W, out, K, r0, r1)
+    ldr     x2, [x19, #T_K]
+    mov     x3, x4
+    mov     x4, x5
+    bl      _matmul_q8_0_batch_range
+    b       9f
+3:  ADDR    x9, _q8_xf
     ldr     x1, [x9]
     ldr     x2, [x19, #T_OUT]
     ldr     x3, [x19, #T_K]
@@ -226,6 +236,16 @@ Lworker:
 FUNC(par_matmul)
     ADDR    x9, tp_state
     str     xzr, [x9, #T_KIND]
+    str     x0, [x9, #T_W]
+    str     x1, [x9, #T_OUT]
+    str     x2, [x9, #T_K]
+    str     x3, [x9, #T_ROWS]
+    b       Lrun
+
+FUNC(par_bmatmul)
+    ADDR    x9, tp_state
+    mov     x10, #JOB_BMM
+    str     x10, [x9, #T_KIND]
     str     x0, [x9, #T_W]
     str     x1, [x9, #T_OUT]
     str     x2, [x9, #T_K]

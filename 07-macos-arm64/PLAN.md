@@ -46,11 +46,11 @@
 | 能力 | 上游（x86 / RTX） | 07 macOS | 歸屬 |
 |---|---|---|---|
 | Qwen3-0.6B Q8_0 `.asmbin` v1/v2 | 01 CPU | CPU + Metal 完成 | M2/M3 |
-| Qwen3-1.7B / 4B（tied embedding） | 01（`export_weights.py`） | loader 應該能吃，但沒跑過 | M5 |
-| Qwen3-8B（untied `lm_head`） | 01 | loader 拒絕（`-6`） | M5 |
+| Qwen3-1.7B / 4B（tied embedding） | 01（`export_weights.py`） | 4B 尺寸用合成權重驗過（M5.2）；真權重下載中 | M5 |
+| Qwen3-8B（untied `lm_head`） | 01 | loader 與 CPU/GPU 已支援，用合成權重驗過（M5.2）；真權重未測 | M5 |
 | Q4_0 / Q4_K（`.asmbin` v4） | 01 | CPU kernel 有（M1），loader 不支援，Metal 沒有 | M5 |
 | temperature / top-p 取樣 | 01 `--temp/--topp/--seed` | 完成（M5.1） | M5 |
-| CPU 批次 prefill | 01 | 逐 token | M5 |
+| CPU 批次 prefill | 01 | 完成（M5.4） | M5 |
 | GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | 無 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
 | OpenAI 相容 HTTP 服務 | server + 外部 adapter | server 已移植（M4），沒有接真引擎的 adapter | M5 |
 | Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | 無 | M6 |
@@ -196,8 +196,14 @@ M5 的順序：
   - 取樣時 `--gpu` 不走 GPU argmax 的管線化解碼（每個 token 都要把 logits 拿回 CPU）；greedy 仍走管線
   - 驗證：`make test-sample`（`tests/test_sample.py`）在 vocab 3 / 5 / 37 / 1000 / 151,936 上：RNG 狀態與 xorshift64* 完全相同、每個 token 跟「在 kernel 自己的 probs 上重放選取規則」完全一致（0 個不同）、probs 對 float64 softmax 的誤差 ≤ 2e-5、多次抽樣的分布與保留後重新正規化的機率一致（TV < 0.08）
   - 端到端（Qwen3-0.6B）：`--temp 0` 與預設 greedy 相同；同一個 seed 每次結果相同、不同 seed 不同；`--gpu` 取樣的 token 跟 CPU `--exact` 完全相同（3 組設定）；`make verify`（greedy 對參考、GPU == CPU）照樣全部通過
+- **M5.2 更大的 Qwen3（進行中）**（2026-12-06）：loader 支援 untied `lm_head`（header offset 112，Qwen3-8B），`M_HEAD` 指向它（tied 時等於 embedding），CPU 與 Metal 的 LM head 都改讀 `M_HEAD`
+  - `scripts/verify_ref.py` 只讀到 header offset 112、永遠拿 embedding 當 LM head；`tests/verify_ref_untied.py` 包一層：有 untied head 時只把最後那個 matvec 換成 `lm_head`，tied 模型的輸出跟原版逐字相同
+  - 沒有真權重也能驗：`make verify-synth` 用 `scripts/make_synth_hf.py` 造兩個隨機權重的 checkpoint（真的 Qwen3 詞表與特殊 token）：(a) untied head、dim 256；(b) Qwen3-4B 的尺寸（2560 / 9728、32 heads / 8 kv），v2 row stride 2720 / 10336 只對齊 32 byte。兩者 `--exact` 與 `--gpu` 都 greedy 32/32 一致、logits cos = 1.0，`compare_gpu_cpu.py` 全部通過；原版 `verify_ref.py` 對 (a) 得到 cos ≈ 0、0/32（證明測試分得出用錯 head）
+  - 還沒做：真的 1.7B / 4B / 8B 權重（這台網路約 0.4–0.6 MB/s，1.7B 的 BF16 約 4 GB、要 2–3 小時）
+- **M5.4 CPU 批次 prefill**（2026-12-06）：`_transformer_forward_batch` 一次處理 32 個 token（同 x86 `PREFILL_BATCH`）：每層的 7 個投影用新的 `_matmul_q8_0_batch_range`（row 在外、token 在內：一列權重從記憶體讀一次，給 32 個 token 用），每個 (row, token) 跑的是跟逐 token 一樣的 `ROWDOT`；其餘（norm、QK-norm、RoPE、寫 KV、因果 attention、residual）照順序逐 token 跑同一套函式，只是把 `M_Q`/`M_K`/`M_V`/`M_ATT`/`M_COS`/`M_SIN` 指到該 token 那一列，所以結果逐位元相同。只用在預設的 Q8 模式；`--exact`、`--dump-layers`、`--gpu`、Q4 照舊；`--no-batch` 可關掉（同 01）
+  - 驗證：`tests/compare_prefill.py`（掛進 `make verify`）：prompt 1 / 2 / 31 / 32 / 33 / 64 / 65 / 97 / 500 個 token × `-t 1/3/8`，prefill logits、最後的 hidden、生成的 token 跟 `--no-batch` 逐 byte 相同；3 輪 `--chat` 輸出相同；`make test`、`make verify`、`make verify-synth` 全部通過
+  - 速度（Qwen3-0.6B，572 token prompt，M1 Pro 8 執行緒）：CPU prefill 145–170 → 約 400 tok/s（2.4–2.8 倍）
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
-  - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
   - Q4_0 / Q4_K 模型（`.asmbin` v4）：kernel 已在 M1 完成，loader 還不支援 v4
   - GGUF 載入
   - Qwen3.5 專用：`sigmoid_mul`、`scale_f32`、`conv4_step`、`deltanet_head`。Qwen3.5-2B 是主要目標之一，要用到這些

@@ -367,7 +367,7 @@ Lg_final:
     ldr     x26, [x19, #M_FNORM]
     mov     x25, #1
     GRMS    M_X, M_X, x26, M_DIM, x25, 256
-    ldr     x26, [x19, #M_EMB]          // tied LM head
+    ldr     x26, [x19, #M_HEAD]         // LM head (tied: = embedding)
     ARGR    x26, 0
     ARGF    M_X, 1
     ARGF    M_LOGITS, 2
@@ -559,7 +559,7 @@ Lp_final:
     mov     x1, #1
     mov     x2, #256
     bl      _gpu_groups
-    ARGF    M_EMB, 0
+    ARGF    M_HEAD, 0
     ARGF    M_X, 1
     ARGF    M_LOGITS, 2
     U32F    M_DIM, 3

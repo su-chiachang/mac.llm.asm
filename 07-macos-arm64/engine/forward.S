@@ -8,6 +8,8 @@
 //   logits = embed^T rmsnorm(x)        (tied LM head)
 //
 //   _transformer_forward(u64 token, u64 pos, u64 want_logits)
+//   _transformer_forward_batch(const u32 *tokens, u64 pos0, u64 B, u64 want_logits)
+//       CPU batched prefill of B <= CPU_PB tokens at pos0.. (default Q8 mode only)
 //   _attn_range(u64 layer, u64 pos, u64 h0, u64 h1)   GQA heads h0..h1-1
 // ============================================================================
 
@@ -190,7 +192,7 @@ Lfw_final:
     ldr     s0, [x19, #M_EPS]
     bl      _rmsnorm
     QUANT   M_X, M_DIM
-    ldr     x0, [x19, #M_EMB]
+    ldr     x0, [x19, #M_HEAD]
     ldr     x1, [x19, #M_LOGITS]
     ldr     x2, [x19, #M_DIM]
     ldr     x3, [x19, #M_VOCAB]
@@ -202,6 +204,277 @@ Lfw_ret:
     ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #96
+    ret
+
+// ----------------------------------------------------------------------------
+// _transformer_forward_batch(tokens x0, pos0 x1, B x2, want_logits x3)
+// Role of shared/transformer.asm transformer_forward_batch: the seven
+// projections of a layer run once for all B tokens (_par_bmatmul: a weight row
+// is streamed once, reused for every token); everything else (norms, QK-norm,
+// RoPE, KV write, causal attention, residuals) runs token by token in order
+// through the same routines as _transformer_forward, by pointing M_Q / M_K /
+// M_V / M_ATT / M_COS / M_SIN at token b's rows. Every value is computed with
+// the same operation sequence as the per-token path: bit-identical results.
+// Rows: BX/BXB [B][dim], BQ/BATT [B][qdim], BK/BV [B][kvdim], BXB2 [B][dim],
+// BHB/BHB2 [B][hidden], BCOS/BSIN [B][hd/2]; Q8 activations in _q8b_xq/_q8b_xs.
+// want_logits: logits of the last token (its x is copied to M_X, then the
+// per-token final norm + LM head run unchanged).
+// ----------------------------------------------------------------------------
+#define FB_POS0   96
+#define FB_B      104
+#define FB_SAVE   112       // saved M_Q, M_K, M_V, M_ATT, M_COS, M_SIN (48 B)
+#define FB_I      160
+#define FB_FRAME  176
+#define Q8_MAX_K_FB 16384     // = Q8_MAX_K in kernels/matmul.S (batch slot stride)
+
+// row address: dst = [x19 + field] + idx * [x19 + lenfield] * 4
+.macro ROWP dst, field, idx, lenf
+    ldr     \dst, [x19, #\lenf]
+    mul     \dst, \dst, \idx
+    ldr     x17, [x19, #\field]
+    add     \dst, x17, \dst, lsl #2
+.endm
+// quantize row b (x26) of field (length lenf) into batch slot b
+.macro BQUANT field, lenf
+    ROWP    x0, \field, x26, \lenf
+    ldr     x1, [x19, #\lenf]
+    ADDR    x2, _q8b_xq
+    mov     x9, #Q8_MAX_K_FB
+    madd    x2, x26, x9, x2
+    ADDR    x3, _q8b_xs
+    mov     x9, #(Q8_MAX_K_FB / 32 * 4)
+    madd    x3, x26, x9, x3
+    bl      _quantize_x_q8_0_to
+.endm
+// batched projection: weights at layer offset wofs, output rows field (len outf)
+.macro BMATMUL wofs, out, kf, rf
+    ldr     x9, [x19, #\rf]
+    lsl     x9, x9, #2
+    ADDR    x10, _q8b_ostride
+    str     x9, [x10]
+    ldr     x9, [x19, #\wofs]
+    add     x0, x23, x9
+    ldr     x1, [x19, #\out]
+    ldr     x2, [x19, #\kf]
+    ldr     x3, [x19, #\rf]
+    bl      _par_bmatmul
+.endm
+// for b (x26) = 0 .. B-1: body
+.macro FOR_B lbl
+    mov     x26, #0
+\lbl:
+.endm
+.macro NEXT_B lbl
+    add     x26, x26, #1
+    ldr     x9, [sp, #FB_B]
+    cmp     x26, x9
+    b.lo    \lbl
+.endm
+FUNC(transformer_forward_batch)
+    sub     sp, sp, #FB_FRAME
+    stp     x29, x30, [sp]
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    GM      x19
+    mov     x28, x0                     // tokens
+    str     x1, [sp, #FB_POS0]
+    str     x2, [sp, #FB_B]
+    mov     x21, x3                     // want_logits
+    ADDR    x9, _q8b_n
+    str     x2, [x9]
+    ldp     x9, x10, [x19, #M_Q]        // M_Q, M_K
+    stp     x9, x10, [sp, #FB_SAVE]
+    ldr     x9, [x19, #M_V]
+    ldr     x10, [x19, #M_ATT]
+    stp     x9, x10, [sp, #FB_SAVE + 16]
+    ldr     x9, [x19, #M_COS]
+    ldr     x10, [x19, #M_SIN]
+    stp     x9, x10, [sp, #FB_SAVE + 32]
+
+    // x[b] = embed[tok[b]] ; cos/sin rows for pos0 + b
+    FOR_B   Lfb_emb
+    ldr     w0, [x28, x26, lsl #2]
+    ldr     x9, [x19, #M_EMB]
+    ldr     x10, [x19, #M_EMB_RS]
+    madd    x0, x0, x10, x9
+    ROWP    x1, M_BX, x26, M_DIM
+    ldr     x2, [x19, #M_DIM]
+    bl      _dequant_row_q8_0
+    ldr     x9, [x19, #M_HD]
+    lsr     x9, x9, #1
+    mul     x9, x9, x26
+    ldr     x0, [x19, #M_BCOS]
+    add     x0, x0, x9, lsl #2
+    ldr     x1, [x19, #M_BSIN]
+    add     x1, x1, x9, lsl #2
+    ldr     x2, [x19, #M_INVF]
+    ldr     x3, [x19, #M_HD]
+    lsr     x3, x3, #1
+    ldr     x4, [sp, #FB_POS0]
+    add     x4, x4, x26
+    bl      _compute_rope_cs
+    NEXT_B  Lfb_emb
+
+    mov     x22, #0                     // layer
+    ldr     x23, [x19, #M_LAYERS]
+Lfb_layer:
+    ldr     x9, [x19, #M_NL]
+    cmp     x22, x9
+    b.hs    Lfb_final
+
+    // ---- attention: norm + quantize every token, batched Q/K/V ----
+    FOR_B   Lfb_n1
+    ROWP    x0, M_BXB, x26, M_DIM
+    ROWP    x1, M_BX, x26, M_DIM
+    mov     x2, x23
+    ldr     x3, [x19, #M_DIM]
+    ldr     s0, [x19, #M_EPS]
+    bl      _rmsnorm
+    BQUANT  M_BXB, M_DIM
+    NEXT_B  Lfb_n1
+    BMATMUL M_L_Q, M_BQ, M_DIM, M_QDIM
+    BMATMUL M_L_K, M_BK, M_DIM, M_KVDIM
+    BMATMUL M_L_V, M_BV, M_DIM, M_KVDIM
+
+    // ---- per token, in order: QK-norm, RoPE, KV write, causal attention ----
+    mov     x9, #0
+    str     x9, [sp, #FB_I]
+Lfb_tok:
+    ldr     x26, [sp, #FB_I]
+    ROWP    x9, M_BQ, x26, M_QDIM
+    str     x9, [x19, #M_Q]
+    ROWP    x9, M_BATT, x26, M_QDIM
+    str     x9, [x19, #M_ATT]
+    ROWP    x9, M_BK, x26, M_KVDIM
+    str     x9, [x19, #M_K]
+    ROWP    x9, M_BV, x26, M_KVDIM
+    str     x9, [x19, #M_V]
+    ldr     x9, [x19, #M_HD]
+    lsr     x9, x9, #1
+    mul     x9, x9, x26
+    ldr     x10, [x19, #M_BCOS]
+    add     x10, x10, x9, lsl #2
+    str     x10, [x19, #M_COS]
+    ldr     x10, [x19, #M_BSIN]
+    add     x10, x10, x9, lsl #2
+    str     x10, [x19, #M_SIN]
+    ldr     x20, [sp, #FB_POS0]
+    add     x20, x20, x26               // pos of token b (KVSTORE / par_attn)
+    HEADNORM M_Q, M_NH, M_L_QN
+    HEADNORM M_K, M_NKV, M_L_KN
+    ldr     x0, [x19, #M_Q]
+    ldr     x1, [x19, #M_COS]
+    ldr     x2, [x19, #M_SIN]
+    ldr     x3, [x19, #M_NH]
+    ldr     x4, [x19, #M_HD]
+    bl      _rope_apply
+    ldr     x0, [x19, #M_K]
+    ldr     x1, [x19, #M_COS]
+    ldr     x2, [x19, #M_SIN]
+    ldr     x3, [x19, #M_NKV]
+    ldr     x4, [x19, #M_HD]
+    bl      _rope_apply
+    KVSTORE M_K, M_KC
+    KVSTORE M_V, M_VC
+    mov     x0, x22
+    mov     x1, x20
+    bl      _par_attn
+    ldr     x26, [sp, #FB_I]
+    BQUANT  M_BATT, M_QDIM
+    ldr     x26, [sp, #FB_I]
+    add     x26, x26, #1
+    str     x26, [sp, #FB_I]
+    ldr     x9, [sp, #FB_B]
+    cmp     x26, x9
+    b.lo    Lfb_tok
+
+    // ---- output projection + residual ----
+    BMATMUL M_L_O, M_BXB2, M_QDIM, M_DIM
+    FOR_B   Lfb_r1
+    ROWP    x0, M_BX, x26, M_DIM
+    ROWP    x1, M_BXB2, x26, M_DIM
+    ldr     x2, [x19, #M_DIM]
+    bl      _vec_add
+    NEXT_B  Lfb_r1
+
+    // ---- MLP ----
+    FOR_B   Lfb_n2
+    ROWP    x0, M_BXB, x26, M_DIM
+    ROWP    x1, M_BX, x26, M_DIM
+    ldr     x9, [x19, #M_L_PN]
+    add     x2, x23, x9
+    ldr     x3, [x19, #M_DIM]
+    ldr     s0, [x19, #M_EPS]
+    bl      _rmsnorm
+    BQUANT  M_BXB, M_DIM
+    NEXT_B  Lfb_n2
+    BMATMUL M_L_G, M_BHB, M_DIM, M_HID
+    BMATMUL M_L_U, M_BHB2, M_DIM, M_HID
+    FOR_B   Lfb_act
+    ROWP    x0, M_BHB, x26, M_HID
+    ROWP    x1, M_BHB2, x26, M_HID
+    ldr     x2, [x19, #M_HID]
+    bl      _silu_mul
+    BQUANT  M_BHB, M_HID
+    NEXT_B  Lfb_act
+    BMATMUL M_L_D, M_BXB2, M_HID, M_DIM
+    FOR_B   Lfb_r2
+    ROWP    x0, M_BX, x26, M_DIM
+    ROWP    x1, M_BXB2, x26, M_DIM
+    ldr     x2, [x19, #M_DIM]
+    bl      _vec_add
+    NEXT_B  Lfb_r2
+
+    ldr     x9, [x19, #M_LSTRIDE]
+    add     x23, x23, x9
+    add     x22, x22, #1
+    b       Lfb_layer
+
+Lfb_final:
+    // restore the per-token buffers
+    ldp     x9, x10, [sp, #FB_SAVE]
+    stp     x9, x10, [x19, #M_Q]
+    ldp     x9, x10, [sp, #FB_SAVE + 16]
+    str     x9, [x19, #M_V]
+    str     x10, [x19, #M_ATT]
+    ldp     x9, x10, [sp, #FB_SAVE + 32]
+    str     x9, [x19, #M_COS]
+    str     x10, [x19, #M_SIN]
+    // x of the last token -> M_X (also what --dump-hidden reads)
+    ldr     x26, [sp, #FB_B]
+    sub     x26, x26, #1
+    ROWP    x1, M_BX, x26, M_DIM
+    ldr     x0, [x19, #M_X]
+    ldr     x2, [x19, #M_DIM]
+1:  ldr     q0, [x1], #16
+    str     q0, [x0], #16
+    subs    x2, x2, #4
+    b.ne    1b
+    cbz     x21, Lfb_ret
+    ldr     x0, [x19, #M_X]
+    ldr     x1, [x19, #M_X]
+    ldr     x2, [x19, #M_FNORM]
+    ldr     x3, [x19, #M_DIM]
+    ldr     s0, [x19, #M_EPS]
+    bl      _rmsnorm
+    QUANT   M_X, M_DIM
+    ldr     x0, [x19, #M_HEAD]
+    ldr     x1, [x19, #M_LOGITS]
+    ldr     x2, [x19, #M_DIM]
+    ldr     x3, [x19, #M_VOCAB]
+    bl      _par_matmul
+Lfb_ret:
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp]
+    add     sp, sp, #FB_FRAME
     ret
 
 // ----------------------------------------------------------------------------

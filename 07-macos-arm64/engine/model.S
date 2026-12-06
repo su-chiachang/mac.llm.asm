@@ -5,7 +5,8 @@
 //       -> x0 = 0 ok | -1 open | -2 short/truncated | -3 not ASML v1/v2
 //                    | -4 bad dims | -5 out of memory
 //                    | -6 unsupported variant (Q4/v4 or unknown flags, no QK-norm,
-//                         untied lm_head, merge table not 2^19 slots, small vocab)
+//                         tied flag != (lm_head offset == 0), merge table not
+//                         2^19 slots, small vocab)
 //                    | -7 a tensor or tokenizer table lies outside the file
 // Weights are mmap'd read-only and used in place. Activation buffers and the
 // KV cache are anonymous mappings (zero, committed lazily as they are touched).
@@ -166,11 +167,14 @@ FUNC(model_load)
     ldr     w9, [x22, #H_FLAGS]
     tst     w9, #~(FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16)
     b.ne    Lload_eunsup                // Q4 (v4) or unknown flag bits
-    and     w10, w9, #(FLAG_TIED_EMB | FLAG_QK_NORM)
-    cmp     w10, #(FLAG_TIED_EMB | FLAG_QK_NORM)
-    b.ne    Lload_eunsup
+    tst     w9, #FLAG_QK_NORM
+    b.eq    Lload_eunsup
+    and     w10, w9, #FLAG_TIED_EMB     // tied <=> no separate lm_head (Qwen3-8B: untied)
     ldr     x9, [x22, #H_OFF_LMHEAD]
-    cbnz    x9, Lload_eunsup            // untied lm_head: not supported yet
+    cmp     x9, #0
+    cset    w11, eq
+    cmp     w10, w11
+    b.ne    Lload_eunsup
     ldr     x9, [x19, #M_HTMASK]
     mov     x10, #0x7FFFF
     cmp     x9, x10
@@ -321,6 +325,15 @@ FUNC(model_load)
     ldr     x10, [x22, #H_OFF_FNORM]
     lsl     x12, x23, #2
     INFILE  x10, x12
+    // LM head: tied -> the embedding; untied -> Q8_0 [vocab, dim] at H_OFF_LMHEAD
+    ldr     x9, [x19, #M_EMB]
+    ldr     x10, [x22, #H_OFF_LMHEAD]
+    cbz     x10, 1f
+    ldr     x11, [x19, #M_VOCAB]
+    mul     x12, x11, x14               // vocab * rs(dim): no overflow, checked above
+    INFILE  x10, x12
+    add     x9, x22, x10
+1:  str     x9, [x19, #M_HEAD]
 
     // ---- context length ----
     ldr     x9, [x19, #M_MAXSEQ]
@@ -384,7 +397,7 @@ FUNC(model_load)
     mov     x10, #(GPU_BMAX * GPU_NP * 4)
     mul     x20, x20, x10
     ALLOC   M_APART, x20
-    // batched prefill rows (GPU_BMAX tokens)
+1:  // batched prefill rows (GPU_BMAX tokens; the CPU batch uses the first CPU_PB)
     mov     x9, #(GPU_BMAX * 4)
     mul     x20, x23, x9
     ALLOC   M_BX, x20
@@ -417,7 +430,6 @@ FUNC(model_load)
     ALLOC   M_BIDS, x20
     mov     x20, #16
     ALLOC   M_TOKS, x20
-1:
 
     // ---- constants ----
     ucvtf   s0, x25

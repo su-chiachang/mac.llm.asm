@@ -17,6 +17,8 @@
 //   _dequant_row_q8_0    : (const void *row, float *out, u64 K)
 //   _matmul_q8_0_range   : (const void *W, const float *x, float *out, u64 K,
 //                           u64 r0, u64 r1)   x is unused (reads q8_xq/q8_xs)
+//   _matmul_q8_0_batch_range : (const void *W, float *out, u64 K, u64 r0, u64 r1)
+//                           batched prefill (q8b_n tokens), see below
 //   _dot_f32             : (const float *a, const float *b, u64 n) -> s0
 //   _saxpy_f32           : (float *dst, const float *src, u64 n, float alpha)
 // ============================================================================
@@ -24,6 +26,9 @@
 #include "macros.h"
 
 #define Q8_MAX_K 16384
+#ifndef CPU_PB
+#define CPU_PB   32     // CPU batched-prefill chunk (tokens), as x86 PREFILL_BATCH
+#endif
 
     .text
 
@@ -370,6 +375,69 @@ FUNC(matmul_q8_f32_range)
 // _matmul_q4_dispatch (Q4_0 / Q4_K) lives in matmul_q4.S
 
 // ----------------------------------------------------------------------------
+// _matmul_q8_0_batch_range(const void *W, float *out, u64 K, u64 r0, u64 r1)
+// Batched prefill (role of shared/matmul.asm matmul_q8_0_batch_range): for each
+// weight row r in [r0, r1), for each token b in [0, _q8b_n):
+//   out[b * _q8b_ostride + r * 4] = dot(W[r], token b's Q8_0 activations)
+// with token b quantized at _q8b_xq + b*Q8_MAX_K / _q8b_xs + b*Q8B_XS_STRIDE.
+// Row-outer / token-inner: a weight row is read from DRAM once and reused from
+// L1 for the other tokens. Each (row, token) runs the same ROWDOT as
+// _matmul_q8_0_range, so results are bit-identical to the per-token path.
+// Q8_0 weights only (the caller keeps Q4 and --exact on the per-token path).
+// ----------------------------------------------------------------------------
+#define Q8B_XS_STRIDE (Q8_MAX_K / 32 * 4)
+.macro BROWS is_fp16
+Lbr_row\@:
+    mov     x3, #0                      // token b
+    mov     x5, x1                      // &out[0][r]
+    ADDR    x16, _q8b_xq
+    ADDR    x17, _q8b_xs
+Lbr_tok\@:
+    mov     x9, x7
+    add     x10, x7, x15
+    mov     x11, x16
+    mov     x12, x17
+    ROWDOT  \is_fp16
+    str     s0, [x5]
+    add     x5, x5, x2
+    add     x16, x16, #Q8_MAX_K
+    add     x17, x17, #Q8B_XS_STRIDE
+    add     x3, x3, #1
+    cmp     x3, x0
+    b.lo    Lbr_tok\@
+    add     x7, x7, x8
+    add     x1, x1, #4
+    subs    x6, x6, #1
+    b.ne    Lbr_row\@
+.endm
+
+FUNC(matmul_q8_0_batch_range)
+    subs    x6, x4, x3                  // rows
+    b.le    19f
+    add     x1, x1, x3, lsl #2          // &out[0][r0]
+    mov     x15, x2                     // K
+    and     x14, x2, #~127              // K & ~127
+    ADDR    x9, _g_fp16_scales
+    ldr     w9, [x9]
+    cbnz    w9, 15f
+    add     x8, x2, x2, lsr #3          // v1 stride
+    madd    x7, x3, x8, x0
+    ADDR    x9, _q8b_n
+    ldr     x0, [x9]                    // tokens
+    ADDR    x9, _q8b_ostride
+    ldr     x2, [x9]                    // output token stride (bytes)
+    BROWS   0
+    b       19f
+15: add     x8, x2, x2, lsr #4          // v2 stride
+    madd    x7, x3, x8, x0
+    ADDR    x9, _q8b_n
+    ldr     x0, [x9]
+    ADDR    x9, _q8b_ostride
+    ldr     x2, [x9]
+    BROWS   1
+19: ret
+
+// ----------------------------------------------------------------------------
 // _dot_f32(a, b, n) -> s0 ; _saxpy_f32(dst, src, n, alpha): dst += alpha*src
 // ----------------------------------------------------------------------------
 FUNC(dot_f32)
@@ -431,6 +499,15 @@ Lq8_k:
     .zerofill __DATA,__bss,_g_wq4,4,2
     .zerofill __DATA,__bss,_q8_xf,8,3
     .zerofill __DATA,__bss,_g_exact,4,2
+    // batched prefill activations (CPU_PB tokens), see _matmul_q8_0_batch_range
+    .zerofill __DATA,__bss,_q8b_xq,(CPU_PB*Q8_MAX_K),6
+    .zerofill __DATA,__bss,_q8b_xs,(CPU_PB*Q8B_XS_STRIDE),6
+    .zerofill __DATA,__bss,_q8b_n,8,3
+    .zerofill __DATA,__bss,_q8b_ostride,8,3
+    .globl _q8b_xq
+    .globl _q8b_xs
+    .globl _q8b_n
+    .globl _q8b_ostride
     .globl _q8_xf
     .globl _g_exact
     .globl _q8_xq
