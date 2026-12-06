@@ -159,9 +159,14 @@
   - syscall 改走 libSystem：`SYS` 巨集回傳 `-errno`，而且保留參數暫存器，跟 x86 `syscall` 一樣。`fcntl` 是 variadic，第三個參數要放在堆疊上。macOS 的 `sockaddr_in` 第一個 byte 是 `sin_len`；沒有 `MSG_NOSIGNAL`，所以全域忽略 SIGPIPE（原版本來就有忽略）
   - macOS 沒有 `PR_SET_PDEATHSIG`：server 被 SIGKILL 時，engine 改由 stdin 的 EOF 得知要結束（ABI 本來就規定 stdin 關閉代表 shutdown）
   - 驗證：`runtime/http-server/test_server.py` 是原版測試的 macOS 版，HTTP/JSON/SSE/IPC/並行/中斷的斷言一行都沒改，只把 Linux 專屬的檢查換掉：`/proc` 子程序 → `pgrep -P`、`/proc/<pid>/fd` → `lsof`、ELF 檢查 → Mach-O 只連 libSystem。原版檢查沒開 `/dev/nvidia`，用意是確認 HTTP process 不持有 GPU；這裡改由「只連 libSystem（沒有 Metal framework）」保證。外部 adapter 直接用原版的 `test_adapter.py`。連跑 4 次都通過，stress 前後都是 7 個 fd（跟 Linux 的結果一樣），mock 串流中位數：headers 0.26–0.38 ms、第一個內容 0.27–0.39 ms、6.2–7.6 萬 byte token/s。已掛進 `make test`（`make test-http`）
-- **M4 待做**：Phase 03 訓練器（AVX2 → NEON，`verify_train_ref.py`）
+- **M4.3 訓練器（`train/`）**（2026-12-06，M4 完成）：把 `03-minigpt-train`（約 8,300 行 NASM：6x16 SGEMM、執行緒池、RMSNorm/RoPE/attention/SwiGLU/cross-entropy 的前向與反向、AdamW、checkpoint、Braille TUI）加上它用到的 `shared/syscalls.asm` / `shared/math.asm` 函式翻成 AArch64，輸出 `build/asm-gpt-train`（只連 libSystem）
+  - 沿用 M4.2 的慣例（`train/train.h`）：暫存器固定對應，`ymmN` 拆成 `vN`（lane 0–3）+ `v(N+16)`（lane 4–7），16 個 ymm 剛好用完 32 個 v 暫存器；`vfmadd231ps` → `fmla`（同樣是 fused，捨入相同）；水平加總保持 x86 的配對順序；`CALL`/`RET` 模擬 x86 呼叫堆疊，所以堆疊參數在 callee 裡是 `[sp+16+8i]`
+  - 執行緒池：`clone` + `futex` → pthread（2 MiB 堆疊）+ `os_sync_wait_on_address` / `os_sync_wake_by_address_all`（macOS 14.4+）。x86 是 TSO、ARM 不是，所以發布工作用 `ldaddal`（release）、worker 讀 generation 用 `ldar`、完成旗標用 `stlr`/`ldar`，睡眠/喚醒兩邊各一個 `dmb ish`，不會漏掉喚醒
+  - 其他 OS 差異：`fstat` 只把 `st_size` 搬到 Linux `struct stat` 的位置（offset 48）；`sched_getaffinity` → `sysconf(_SC_NPROCESSORS_ONLN)`；`ioctl(TCGETS)` → `isatty`；`open`/`mkdir` 走 libSystem。`cvttsd2si` 溢位時 x86 得到 INT64_MIN、ARM `fcvtzs` 會飽和，有用到的地方都補回 x86 的結果。橫幅文字改成 AArch64/NEON（TUI 標題寬度跟著改），其餘輸出逐字相同
+  - 驗證：原版 `scripts/verify_train_ref.py`（PyTorch CPU）一字不改：step 0 loss 差 0、每個 tensor 的梯度 max_abs ≤ 4.5e-8、cos = 1.0、10 步 AdamW 後權重差 1.55e-6、`-t 1` / `-t 8` / `-t 16` 逐位元相同（x86 上游的數字是 4.8e-7 / 3.4e-8 / 6.2e-6）；numpy 版 `verify_train_np.py` 也全部通過。已掛進 `make test`（`make test-train`，需要 `data/tinyshakespeare.txt` 與 torch）
+  - 速度（M1 Pro，預設 L=6 D=192 B=16 T=128）：`-t 1` 2,751 tok/s、`-t 8` 16,388 tok/s（6.0 倍）。執行緒池的自旋次數照 x86 原樣，ARM 的 `yield` 比 x86 `pause` 短很多，所以很小的工作量會比較快進入睡眠路徑；沒有重新調
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
-  - `sample_top_p`（temperature 取樣）
+  - `sample_top_p`（temperature 取樣）：推論 CLI 還沒有；訓練器用的 x86 慣例版本在 `train/sys.S`
   - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
   - Q4_0 / Q4_K 模型（`.asmbin` v4）：kernel 已在 M1 完成，loader 還不支援 v4
   - GGUF 載入

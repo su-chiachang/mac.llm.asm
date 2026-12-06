@@ -16,9 +16,9 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http verify clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train train verify clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
-     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server
+     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train
 
 $(BUILD):
 	mkdir -p $@
@@ -45,7 +45,7 @@ $(BUILD)/test_%.o: tests/test_%.S kernels/macros.h | $(BUILD)
 $(BUILD)/test_%: $(BUILD)/test_%.o $(KERNELS)
 	$(CC) $(ARCH) $^ -o $@
 
-test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http
+test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train
 test-math: $(BUILD)/test_math
 	$(PY) $(REPO)/scripts/test_math.py $(BUILD)/test_math
 
@@ -110,6 +110,25 @@ $(BUILD)/asm-llm-server: $(HTTP_SRC) | $(BUILD)
 	$(CC) $(ARCH) -I$(HTTP) $(HTTP)/server.S -o $@
 test-http: $(BUILD)/asm-llm-server
 	$(PY) $(HTTP)/test_server.py $(BUILD)/asm-llm-server
+
+# M4: 03-minigpt-train (pure-asm Mini-GPT trainer, AVX2 -> NEON, clone/futex ->
+# pthread + os_sync_wait_on_address). Gate: the original PyTorch reference
+# harness (loss / per-tensor grads / 10-step AdamW / -t 1,8,16 determinism),
+# plus the independent numpy replay.
+TRAIN      := train
+TRAIN_OBJS := $(addprefix $(BUILD)/train/,sys.o sgemm.o kernels.o model.o tui.o main.o)
+DATA       ?= $(REPO)/data/tinyshakespeare.txt
+$(BUILD)/train:
+	mkdir -p $@
+$(BUILD)/train/%.o: $(TRAIN)/%.S $(TRAIN)/train.h | $(BUILD)/train
+	$(CC) $(ARCH) -I$(TRAIN) -c $< -o $@
+$(BUILD)/asm-gpt-train: $(TRAIN_OBJS)
+	$(CC) $(ARCH) $^ -o $@
+train: $(BUILD)/asm-gpt-train
+test-train: $(BUILD)/asm-gpt-train
+	@test -f $(DATA) || { echo "missing $(DATA): see 03-minigpt-train/README.md" >&2; exit 2; }
+	$(PY) $(REPO)/scripts/verify_train_ref.py --bin $(BUILD)/asm-gpt-train --data $(DATA)
+	$(PY) $(REPO)/scripts/verify-train-np/verify_train_np.py --bin $(abspath $(BUILD)/asm-gpt-train) --data $(abspath $(DATA))
 
 clean:
 	rm -rf $(BUILD)
