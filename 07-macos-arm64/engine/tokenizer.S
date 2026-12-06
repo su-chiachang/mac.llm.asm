@@ -8,6 +8,8 @@
 //
 //   _tok_encode(const u8 *s, u64 len, u32 *out) -> count
 //   _tok_chat_prompt(const u8 *s, u64 len, u64 think, u32 *out) -> count
+//   _tok_encode_special(const u8 *s, u64 len, u32 *out) -> count
+//                                         rendered text with control tokens
 //   _tok_write(u64 fd, u64 id)            write the token's bytes
 // ============================================================================
 
@@ -131,6 +133,89 @@ FUNC(tok_chat_prompt)
 1:  mov     x0, x10
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #32
+    ret
+
+// --engine (ABI v1): the server sends the chat template already rendered, with
+// literal control-token spellings. Any spelling of ids 151643..151668
+// (<|endoftext|> .. </think>, from the model's own token table; longest match
+// at a '<') becomes that id; the text between them is _tok_encode'd. out needs
+// room for len ids.
+FUNC(tok_encode_special)
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    mov     x19, x0                     // s
+    mov     x20, x1                     // len
+    mov     x21, x2                     // out
+    mov     x22, #0                     // count
+    mov     x23, #0                     // segment start
+    mov     x24, #0                     // i
+    GM      x9
+    ldr     x27, [x9, #M_TOFFS]
+    ldr     x28, [x9, #M_TBYTES]
+1:  cmp     x24, x20
+    b.hs    8f
+    ldrb    w9, [x19, x24]
+    cmp     w9, #'<'
+    b.ne    6f
+    mov     x25, #0                     // best length
+    mov     x26, #0                     // best id
+    mov     x10, #(TOK_ENDOFTEXT & 0xFFFF)
+    movk    x10, #(TOK_ENDOFTEXT >> 16), lsl #16
+2:  ldr     w11, [x27, x10, lsl #2]
+    add     x12, x10, #1
+    ldr     w12, [x27, x12, lsl #2]
+    sub     x12, x12, x11               // its length
+    cmp     x12, x25
+    b.ls    5f                          // empty, or not longer than the best
+    add     x13, x24, x12
+    cmp     x13, x20
+    b.hi    5f
+    add     x11, x28, x11
+    mov     x13, #0
+3:  ldrb    w14, [x11, x13]
+    add     x15, x24, x13
+    ldrb    w15, [x19, x15]
+    cmp     w14, w15
+    b.ne    5f
+    add     x13, x13, #1
+    cmp     x13, x12
+    b.lo    3b
+    mov     x25, x12
+    mov     x26, x10
+5:  add     x10, x10, #1
+    mov     x11, #(TOK_THINK_END & 0xFFFF)
+    movk    x11, #(TOK_THINK_END >> 16), lsl #16
+    cmp     x10, x11
+    b.ls    2b
+    cbz     x25, 6f
+    add     x0, x19, x23                // flush the text before it
+    sub     x1, x24, x23
+    add     x2, x21, x22, lsl #2
+    bl      _tok_encode
+    add     x22, x22, x0
+    str     w26, [x21, x22, lsl #2]
+    add     x22, x22, #1
+    add     x24, x24, x25
+    mov     x23, x24
+    b       1b
+6:  add     x24, x24, #1
+    b       1b
+8:  add     x0, x19, x23
+    sub     x1, x24, x23
+    add     x2, x21, x22, lsl #2
+    bl      _tok_encode
+    add     x0, x22, x0
+    ldp     x27, x28, [sp, #80]
+    ldp     x25, x26, [sp, #64]
+    ldp     x23, x24, [sp, #48]
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #96
     ret
 
 FUNC(tok_write)

@@ -52,7 +52,7 @@
 | temperature / top-p 取樣 | 01 `--temp/--topp/--seed` | 完成（M5.1） | M5 |
 | CPU 批次 prefill | 01 | 完成（M5.4） | M5 |
 | GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | Q8_0 完成（M5.5）；Q4_K_M（混 Q6_K）未做 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
-| OpenAI 相容 HTTP 服務 | server + 外部 adapter | server 已移植（M4），沒有接真引擎的 adapter | M5 |
+| OpenAI 相容 HTTP 服務 | server + 外部 adapter | 完成：server（M4）+ `llm-asm --model` 當引擎（M5.6） | M5 |
 | Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | 無 | M6 |
 | Qwen3.5 / Qwen4 35B-A3B MoE | 00-engine（SM86 SASS） | 無 | M6 延伸（Q4_K_M 約 20.5 GiB，32 GB 統一記憶體勉強放得下） |
 
@@ -236,6 +236,11 @@ M5 的順序：
   - 來回測試（官方 0.6B 沒有的情況）：`tests/asmbin_to_gguf.py` 把 verify-synth 的合成檔寫回 GGUF（張量反序放、tokenizer 從檔案自己的表重建），u256（untied `output.weight`）與 q4x2（Qwen3-4B 維度，row stride 只是 32 的倍數、矩陣之間有 padding）載入後與 `export_weights.py` 原檔逐位元相同，參考轉換器也一樣；CPU 與 `--gpu` 輸出相同
   - 轉換時間約 0.15 秒（0.6B），之後 decode 速度與 `.asmbin` 相同
   - 限制：GGUF 的 max_seq_len 固定是 min(4096, context_length)，`-c` 超過 4096 會被截到 4096（`.asmbin` 可以重新匯出時用 `--max-seq-len`）
+- **M5.6 服務**（2026-12-06）：`llm-asm --model ID` 是 Engine ABI v1 的引擎（新的 `engine/serve.S`），`asm-llm-server --engine build/llm-asm --model ID --engine-arg -m --engine-arg model.gguf [--engine-arg --gpu] --template qwen3` 就能用真模型回答；沒有 `-m` 時 ID 本身就是模型檔。上游沒有真的 adapter（只有 mock 與測試用的 `test_adapter.py`），這是第一個
+  - BEGIN：伺服器送來的是套好模板的文字，`_tok_encode_special`（`tokenizer.S`）把 id 151643..151668 的字面拼法（`<|im_start|>`、`<think>`…，從模型自己的 token 表取、最長匹配）換成單一 id，中間的文字照常 BPE；結果跟 CLI 的 `_tok_chat_prompt` 相同。READY 回報實際 token 數與重用的 KV 數：KV 裡已有的 id（上一個請求的 prompt + 已餵進去的 token）跟新 prompt 相同的前綴直接保留，至少重跑最後一個 prompt token 拿 logits；prefill 走 `main.S` 抽出來的 `_prefill_ids`（GPU 批次 / CPU 批次 / 逐 token，同 CLI）
+  - NEXT：先把上一個 token 餵進去（延後做，所以 TOKEN 一選出就送出），再用請求的 temperature 取樣（0 = greedy；top-p 與 PRNG 照 CLI 的 `--topp/--seed`）；EOS 或 context 滿了回 END。CANCEL 丟掉待餵的 token 回 ACK；空 prompt、放不進 context 的 prompt、沒有請求的 NEXT 回 ERROR（可恢復）；格式錯的 frame 結束程序（exit 1），stdin EOF 正常結束。max_tokens、stop、JSON 由 server 負責
+  - 驗證 `make verify-engine`（`tests/test_engine.py`，CPU 與 `--gpu` 各一輪）：三個 prompt（含中文、emoji、換行）的 READY token 數與 CLI 相同、greedy 回答與 CLI `-p` 逐 byte 相同；第二輪重用 27/49 個 KV token，回答與沒有 cache 的新程序相同；CANCEL 後同一 prompt 重用 48/49、回答相同；ERROR 後繼續服務；`-c 24` 時太長的 prompt 回 ERROR、生成中 context 滿了回 END；同一 seed 的取樣兩次相同；壞 frame 結束程序。接著經過真的 `asm-llm-server`：`/v1/chat/completions` 一般與 SSE 回應都等於 CLI 的回答、prompt_tokens 相同；多輪對話回報 cached_tokens（14/41：server 的 qwen3 模板重繪上一輪 assistant 時不帶空的 think 區塊，所以前綴在那裡分歧，跟官方模板一致）；SIGTERM 正常結束
+  - 限制：tokenizer 沒有 pretokenizer（同 CLI 與 x86），BPE 是 O(n²)，很長的 prompt 會慢；KV 重用只看「上一個請求」，沒有多組 cache（那是 `runtime/scheduler` 的事）
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
   - Q4 的 CPU 批次 prefill（目前 Q4 prefill 逐 token）；Metal Q4 matvec 調校（目前每個 lane 讀 32 byte 只用一半）
   - GGUF 的 Q4_K_M / Q6_K（官方 4B/8B 的 Q4_K_M 混用 Q6_K，而且各層型別不一致）；4B/8B 的官方 Q8_0 GGUF 未實測

@@ -140,6 +140,7 @@
 #define GPU_PF_NS   8     // attn_prefill simdgroups per threadgroup (= NS in gpu.metal)
 
 // Qwen3 chat template token ids
+#define TOK_ENDOFTEXT  151643
 #define TOK_IM_START   151644
 #define TOK_IM_END     151645
 #define TOK_USER       872

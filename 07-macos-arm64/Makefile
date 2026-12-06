@@ -13,10 +13,10 @@ PY      := $(if $(wildcard $(REPO)/.venv/bin/python3),$(REPO)/.venv/bin/python3,
 KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o
 
 ENGINE  := $(BUILD)/model.o $(BUILD)/gguf.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
-           $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
+           $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/serve.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf verify-engine clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
      $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
      $(BUILD)/test_sample
@@ -153,6 +153,14 @@ verify-gguf: $(BUILD)/llm-asm $(GGUFREF) $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmb
 	  $(PY) tests/test_gguf.py $(BUILD)/llm-asm --gguf $(BUILD)/gguf/$$m.gguf --ref $(SYNTH)/$$m.asmbin \
 	    --no-refusals; done
 	$(MAKE) verify MODEL=$(GGUFREF)
+
+# M5.6 llm-asm as the asm-llm-server engine (Engine ABI v1, engine/serve.S):
+# frames vs the CLI (same prompt count, same greedy answer), prefix KV reuse vs
+# a fresh engine, CANCEL, ERROR, a full context, seeded sampling, bad frames;
+# CPU and --gpu; then the real server over HTTP (plain, SSE, multi-turn).
+ENGINE_MODEL ?= $(GGUF)
+verify-engine: $(BUILD)/llm-asm $(BUILD)/asm-llm-server
+	$(PY) tests/test_engine.py $(BUILD)/llm-asm $(BUILD)/asm-llm-server --model $(ENGINE_MODEL)
 
 verify-synth: $(BUILD)/llm-asm $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
 	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact

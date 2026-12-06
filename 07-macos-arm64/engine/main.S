@@ -41,6 +41,7 @@
 #define O_TOPP    128   // f32 --topp
 #define O_RNG     136   // u64 xorshift64* state (--seed, never 0)
 #define O_NOBATCH 144   // --no-batch: CPU prefill token by token
+#define O_ENGINE  160   // --model ID: Engine ABI v1 on stdin/stdout (asm-llm-server --engine; serve.S)
 #define O_SAVE    152   // --write-asmbin: write the loaded model image (GGUF -> .asmbin v2) and exit
 #define PROBS_MAX 262144 // sampling scratch (floats), >= vocab
 
@@ -144,46 +145,19 @@ Lpick:
     ADDR    x1, g_probs
     b       _sample_top_p
 
-// Lrun_turn(n_prompt): prefill g_ids[0..n) from g_opt.pos, greedy decode,
-// stats. Chat mode: close the turn with <|im_end|>\n and keep the position.
-// ----------------------------------------------------------------------------
-Lrun_turn:
-    stp     x29, x30, [sp, #-96]!
+// _prefill_ids(ids x0, n x1, pos x2): KV cache for ids[0..n) at positions
+// pos.., logits of the last one. --gpu batched; CPU batches of CPU_PB in the
+// default Q8 mode; per token otherwise (--exact, --dump-layers, --no-batch, Q4).
+FUNC(prefill_ids)
+    stp     x29, x30, [sp, #-64]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
-    stp     x21, x22, [sp, #32]
-    stp     x23, x24, [sp, #48]
-    stp     x25, x26, [sp, #64]
-    stp     x27, x28, [sp, #80]
+    stp     x24, x25, [sp, #32]
+    stp     x26, x28, [sp, #48]
+    mov     x24, x0
+    mov     x25, x1
+    mov     x19, x2
     ADDR    x28, g_opt
-    GM      x27
-    mov     x25, x0                     // n_prompt
-    ldr     x19, [x28, #O_POS]          // start position
-    ldr     x20, [x27, #M_CTX]
-    // chat: reset when the turn (+64 tokens of room) does not fit
-    cbz     x19, 1f
-    add     x9, x19, x25
-    add     x9, x9, #64
-    cmp     x9, x20
-    b.lo    1f
-    mov     x19, #0
-    mov     x0, #2
-    ADDR    x1, s_ctx_full
-    bl      _put_str
-1:  add     x9, x19, x25
-    cmp     x9, x20
-    b.hs    Lturn_too_long
-    ldr     x9, [x28, #O_PTOKS]
-    cbz     x9, 2f
-    mov     x0, #2
-    ADDR    x1, s_ptoks
-    ADDR    x2, g_ids
-    mov     x3, x25
-    bl      Lput_ids
-2:  // ---- prefill ----
-    bl      _now_ns
-    str     x0, [x28, #O_T0]
-    ADDR    x24, g_ids
     // --gpu: batched prefill (not with --dump-layers, which needs per-token x)
     cmp     x25, #1
     b.ls    31f
@@ -239,6 +213,63 @@ Lrun_turn:
     add     x26, x26, #1
     cmp     x26, x25
     b.lo    3b
+32: ldp     x26, x28, [sp, #48]
+    ldp     x24, x25, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #64
+    ret
+
+// _pick_temp(logits x0, vocab x1, temp s0): Lpick at this temperature
+// (--engine: per request; top-p and the PRNG state stay those of the CLI)
+FUNC(pick_temp)
+    ADDR    x9, g_opt
+    str     s0, [x9, #O_TEMP]
+    b       Lpick
+
+// Lrun_turn(n_prompt): prefill g_ids[0..n) from g_opt.pos, greedy decode,
+// stats. Chat mode: close the turn with <|im_end|>\n and keep the position.
+// ----------------------------------------------------------------------------
+Lrun_turn:
+    stp     x29, x30, [sp, #-96]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    stp     x23, x24, [sp, #48]
+    stp     x25, x26, [sp, #64]
+    stp     x27, x28, [sp, #80]
+    ADDR    x28, g_opt
+    GM      x27
+    mov     x25, x0                     // n_prompt
+    ldr     x19, [x28, #O_POS]          // start position
+    ldr     x20, [x27, #M_CTX]
+    // chat: reset when the turn (+64 tokens of room) does not fit
+    cbz     x19, 1f
+    add     x9, x19, x25
+    add     x9, x9, #64
+    cmp     x9, x20
+    b.lo    1f
+    mov     x19, #0
+    mov     x0, #2
+    ADDR    x1, s_ctx_full
+    bl      _put_str
+1:  add     x9, x19, x25
+    cmp     x9, x20
+    b.hs    Lturn_too_long
+    ldr     x9, [x28, #O_PTOKS]
+    cbz     x9, 2f
+    mov     x0, #2
+    ADDR    x1, s_ptoks
+    ADDR    x2, g_ids
+    mov     x3, x25
+    bl      Lput_ids
+2:  // ---- prefill ----
+    bl      _now_ns
+    str     x0, [x28, #O_T0]
+    ADDR    x24, g_ids
+    mov     x0, x24
+    mov     x1, x25
+    mov     x2, x19
+    bl      _prefill_ids
 32: add     x19, x19, x25               // pos = next free position
     bl      _now_ns
     str     x0, [x28, #O_T1]
@@ -589,6 +620,7 @@ Larg:
     FLAG    f_seed, Lo_seed
     FLAG    f_nobatch, Lo_nobatch
     FLAG    f_save, Lo_save
+    FLAG    f_engine, Lo_engine
     FLAG    f_h, Lusage
     FLAG    f_help, Lusage
     b       Lusage_err
@@ -671,6 +703,10 @@ Lo_nobatch:
     mov     x9, #1
     str     x9, [x28, #O_NOBATCH]
     b       Larg_next
+Lo_engine:
+    NEXTARG
+    str     x0, [x28, #O_ENGINE]
+    b       Larg_next
 Lo_save:
     NEXTARG
     str     x0, [x28, #O_SAVE]
@@ -690,6 +726,10 @@ Larg_next:
 
 Largs_done:
     ldr     x0, [x28, #O_MODEL]
+    ldr     x9, [x28, #O_ENGINE]
+    cmp     x0, #0
+    csel    x0, x9, x0, eq              // --model ID without -m: ID is the file
+    str     x0, [x28, #O_MODEL]
     cbz     x0, Lusage_err
     ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
@@ -729,6 +769,11 @@ Largs_done:
 2:
     ldr     x0, [x28, #O_THREADS]
     bl      _tp_init
+    ldr     x9, [x28, #O_ENGINE]
+    cbz     x9, 1f
+    bl      _serve_abi                  // --model: asm-llm-server engine
+    b       Lmain_ret
+1:
 
     ldr     x9, [x28, #O_CHAT]
     cbnz    x9, Lchat
@@ -936,6 +981,7 @@ f_topp:     .asciz "--topp"
 f_seed:     .asciz "--seed"
 f_nobatch:  .asciz "--no-batch"
 f_save:     .asciz "--write-asmbin"
+f_engine:   .asciz "--model"
 s_err_save: .asciz "error: cannot write the --write-asmbin file\n"
 s_err_vocab: .asciz "error: vocabulary larger than the sampling buffer\n"
 f_h:        .asciz "-h"
@@ -989,6 +1035,8 @@ s_usage:
     .ascii "  --temp  : temperature, 0 = greedy (default 0); --topp: top-p (default 0.95);\n"
     .ascii "            --seed: sampling PRNG seed (default 42)\n"
     .ascii "  --no-batch: CPU prefill token by token (default: batches of 32, same results)\n"
+    .ascii "  --model ID: engine for asm-llm-server --engine (Engine ABI v1 on stdin/stdout;\n"
+    .ascii "            the model file is -m, or ID itself)\n"
     .ascii "  --write-asmbin file: save the loaded model as .asmbin and exit (GGUF -> .asmbin v2)\n"
     .ascii "  debug   : --dump-hidden file (final normed hidden), --dump-layers file (x per layer)\n"
     .asciz "Qwen3 .asmbin v1/v2 (Q8_0) / v4 (Q4_0, Q4_K) or Qwen3 Q8_0 GGUF, greedy or top-p sampling, AArch64 NEON + Metal.\n"
@@ -1007,6 +1055,7 @@ g_opt:
     .quad   42                          // O_RNG: --seed default
     .quad   0                           // O_NOBATCH
     .quad   0                           // O_SAVE
+    .quad   0                           // O_ENGINE
 
     .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6
