@@ -4,9 +4,12 @@
 // drives it unchanged):
 //   llm-asm -m model.asmbin [-p prompt] [-n max_new] [-t threads] [-c ctx]
 //           [--think] [--raw] [--chat] [--exact] [--dump-logits file] [--print-tokens]
+//           [--temp f] [--topp f] [--seed n]
 // stdout: generated text.  stderr: timings, PROMPT_TOKENS:/GEN_TOKENS: lines.
 // --dump-logits: the prefill (first generated token) logits, vocab x f32.
-// Greedy decoding (argmax); stops on either EOS id, -n tokens or a full context.
+// Greedy (argmax) when --temp <= 0 (default), else temperature + top-p sampling
+// (shared/math.asm sample_top_p, xorshift64* seeded by --seed; same defaults as
+// 01: temp 0, topp 0.95, seed 42). Stops on either EOS id, -n tokens or a full context.
 // --chat: multi-turn REPL on stdin; the KV cache carries over between turns
 // (assistant turns are closed with <|im_end|>\n, as in the x86 engine).
 // Commands: /clear /new /reset, /think /nothink, /quit /exit exit.
@@ -33,6 +36,10 @@
 #define O_CHAT    96
 #define O_POS     104   // chat position (KV length kept between turns)
 #define O_DUMPH   112   // --dump-hidden: final normed hidden state after prefill (dim f32)
+#define O_TEMP    120   // f32 --temp (0 = greedy)
+#define O_TOPP    128   // f32 --topp
+#define O_RNG     136   // u64 xorshift64* state (--seed, never 0)
+#define PROBS_MAX 262144 // sampling scratch (floats), >= vocab
 
     .text
 
@@ -120,6 +127,20 @@ Lput_rate:
 .endm
 
 // ----------------------------------------------------------------------------
+// Lpick(logits x0, vocab x1) -> x0 next token: argmax when temp <= 0, else
+// _sample_top_p(logits, g_probs, vocab, temp, topp, &rng). Keeps x19-x28.
+Lpick:
+    ADDR    x9, g_opt
+    ldr     s0, [x9, #O_TEMP]
+    fcmp    s0, #0.0
+    b.gt    1f
+    b       _argmax_f32
+1:  ldr     s1, [x9, #O_TOPP]
+    add     x3, x9, #O_RNG
+    mov     x2, x1
+    ADDR    x1, g_probs
+    b       _sample_top_p
+
 // Lrun_turn(n_prompt): prefill g_ids[0..n) from g_opt.pos, greedy decode,
 // stats. Chat mode: close the turn with <|im_end|>\n and keep the position.
 // ----------------------------------------------------------------------------
@@ -219,10 +240,10 @@ Lrun_turn:
     bl      _write
     mov     x0, x23
     bl      _close
-41: // ---- greedy decode ----
+41: // ---- decode (greedy or sampled) ----
     ldr     x0, [x27, #M_LOGITS]
     ldr     x1, [x27, #M_VOCAB]
-    bl      _argmax_f32
+    bl      Lpick
     mov     x23, x0                     // next token
     ADDR    x24, g_gen
     mov     x26, #0                     // generated
@@ -231,12 +252,16 @@ Lrun_turn:
     // --gpu (not --dump-layers): pipelined. While the GPU runs the token at
     // pos, the CPU already encodes and commits pos + 1, whose input token is
     // the GPU's own argmax of pos (M_TOKS slots); the CPU only waits for pos.
+    // (greedy only: sampling needs the logits on the CPU for every token)
     ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 5f
     ADDR    x9, _g_dump_layers_fd
     ldr     x9, [x9]
     cbnz    x9, 5f
+    ldr     s0, [x28, #O_TEMP]
+    fcmp    s0, #0.0
+    b.gt    5f
     ADDR    x9, g_inflight
     str     xzr, [x9]
 50: cmp     x26, x22
@@ -324,7 +349,7 @@ Lrun_turn:
     mov     x21, #0
     ldr     x0, [x27, #M_LOGITS]
     ldr     x1, [x27, #M_VOCAB]
-    bl      _argmax_f32
+    bl      Lpick
     mov     x23, x0
     b       5b
 7:  bl      _now_ns
@@ -525,6 +550,9 @@ Larg:
     FLAG    f_gpu, Lo_gpu
     FLAG    f_dumph, Lo_dumph
     FLAG    f_dumpl, Lo_dumpl
+    FLAG    f_temp, Lo_temp
+    FLAG    f_topp, Lo_topp
+    FLAG    f_seed, Lo_seed
     FLAG    f_h, Lusage
     FLAG    f_help, Lusage
     b       Lusage_err
@@ -586,6 +614,23 @@ Lo_dumpl:
     ADDR    x9, _g_dump_layers_fd
     str     x0, [x9]
     b       Larg_next
+Lo_temp:
+    NEXTARG
+    bl      _parse_f32
+    str     s0, [x28, #O_TEMP]
+    b       Larg_next
+Lo_topp:
+    NEXTARG
+    bl      _parse_f32
+    str     s0, [x28, #O_TOPP]
+    b       Larg_next
+Lo_seed:
+    NEXTARG
+    bl      _parse_u64
+    cmp     x0, #0
+    csinc   x0, x0, xzr, ne             // xorshift64* state must be non-zero
+    str     x0, [x28, #O_RNG]
+    b       Larg_next
 Lo_gpu:
     mov     x9, #1
     ADDR    x10, _g_use_gpu
@@ -611,6 +656,11 @@ Largs_done:
     ldr     x1, [x28, #O_CTX]
     bl      _model_load
     cbnz    x0, Lload_fail
+    GM      x9
+    ldr     x9, [x9, #M_VOCAB]
+    mov     x10, #PROBS_MAX
+    cmp     x9, x10
+    b.hi    Lvocab_big
     ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 2f
@@ -737,6 +787,12 @@ Lusage_err:
     bl      _put_str
     mov     w0, #1
     b       Lmain_ret
+Lvocab_big:
+    mov     x0, #2
+    ADDR    x1, s_err_vocab
+    bl      _put_str
+    mov     w0, #2
+    b       Lmain_ret
 Lload_fail:
     neg     x9, x0                      // 1..7
     sub     x9, x9, #1
@@ -775,6 +831,10 @@ f_gpu:      .asciz "--gpu"
 s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
 f_dumph:    .asciz "--dump-hidden"
 f_dumpl:    .asciz "--dump-layers"
+f_temp:     .asciz "--temp"
+f_topp:     .asciz "--topp"
+f_seed:     .asciz "--seed"
+s_err_vocab: .asciz "error: vocabulary larger than the sampling buffer\n"
 f_h:        .asciz "-h"
 f_help:     .asciz "--help"
 c_quit:     .asciz "/quit"
@@ -817,13 +877,15 @@ s_err_ctx:  .asciz "error: prompt does not fit the context (-c)\n"
 s_usage:
     .ascii "usage: llm-asm -m model.asmbin [-p prompt] [-n max_new_tokens] [-t threads]\n"
     .ascii "               [-c ctx_len] [--think] [--raw] [--chat] [--dump-logits file]\n"
-    .ascii "               [--print-tokens] [--exact] [--gpu]\n"
+    .ascii "               [--print-tokens] [--exact] [--gpu] [--temp f] [--topp f] [--seed n]\n"
     .ascii "  -t 0 (default): one thread per performance core\n"
     .ascii "  --chat  : multi-turn REPL (/clear /think /nothink /quit), KV kept across turns\n"
     .ascii "  --exact : Q8_0 x FP32 activations (= x86 FAST_Q8=0), for verification\n"
     .ascii "  --gpu   : run the forward pass on Metal (FP32 activations, same math as --exact)\n"
+    .ascii "  --temp  : temperature, 0 = greedy (default 0); --topp: top-p (default 0.95);\n"
+    .ascii "            --seed: sampling PRNG seed (default 42)\n"
     .ascii "  debug   : --dump-hidden file (final normed hidden), --dump-layers file (x per layer)\n"
-    .asciz "Qwen3 .asmbin v1/v2 (Q8_0), greedy decoding, AArch64 NEON (Apple Silicon).\n"
+    .asciz "Qwen3 .asmbin v1/v2 (Q8_0), greedy or top-p sampling, AArch64 NEON (Apple Silicon).\n"
 
     .section __DATA,__const
     .p2align 3
@@ -834,8 +896,12 @@ Lerr_tab:
     .p2align 3
 g_opt:
     .quad   0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .long   0, 0                        // O_TEMP: 0.0f = greedy
+    .long   0x3F733333, 0               // O_TOPP: 0.95f
+    .quad   42                          // O_RNG: --seed default
 
     .zerofill __DATA,__bss,g_ids,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_gen,(MAX_TOKENS*4),6
     .zerofill __DATA,__bss,g_inflight,8,3   // pipelined decode: committed cb or 0
     .zerofill __DATA,__bss,g_line,LINE_MAX,6
+    .zerofill __DATA,__bss,g_probs,(PROBS_MAX*4),6

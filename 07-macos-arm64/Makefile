@@ -16,9 +16,10 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train train verify clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
-     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train
+     $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
+     $(BUILD)/test_sample
 
 $(BUILD):
 	mkdir -p $@
@@ -45,7 +46,7 @@ $(BUILD)/test_%.o: tests/test_%.S kernels/macros.h | $(BUILD)
 $(BUILD)/test_%: $(BUILD)/test_%.o $(KERNELS)
 	$(CC) $(ARCH) $^ -o $@
 
-test: test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train
+test: test-math test-q4 test-q8 test-ops test-sample test-gpu test-scheduler test-http test-train
 test-math: $(BUILD)/test_math
 	$(PY) $(REPO)/scripts/test_math.py $(BUILD)/test_math
 
@@ -62,6 +63,10 @@ test-gpu: $(BUILD)/test_gpu
 
 test-ops: $(BUILD)/test_ops
 	$(PY) tests/test_ops.py $(BUILD)/test_ops
+
+# temperature / top-p sampling (M5.1): exact token replay, RNG stream, softmax
+test-sample: $(BUILD)/test_sample
+	$(PY) tests/test_sample.py $(BUILD)/test_sample
 
 # End-to-end checks against the NumPy references (need MODEL, default Qwen3-0.6B Q8_0):
 #  1. --exact (Q8_0 x FP32) vs scripts/verify_ref.py: cos ~1.0, every greedy token equal

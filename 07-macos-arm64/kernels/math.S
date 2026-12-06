@@ -23,6 +23,8 @@
 //   _silu_mul        : (float *gate_inout, const float *up, u64 n)
 //   _vec_add         : (float *dst_inout, const float *src, u64 n)
 //   _argmax_f32      : (const float *x, u64 n) -> x0
+//   _sample_top_p    : (const float *logits, float *probs, u64 vocab,
+//                       float temp, float topp, u64 *rng_state) -> x0 token
 //
 // rmsnorm / rope_apply need n % 4 == 0 (model dims); softmax, silu_mul, vec_add,
 // dot_f32 and saxpy_f32 take any n >= 1 (scalar tails, e.g. attention length pos+1).
@@ -474,9 +476,132 @@ FUNC(argmax_f32)
 2:  mov     x0, x9
     ret
 
+// ----------------------------------------------------------------------------
+// _sample_top_p(logits x0, probs x1, vocab x2, temp s0, topp s1, &rng x3) -> x0
+// Port of shared/math.asm sample_top_p (same arithmetic, same RNG stream):
+//   probs = softmax(logits * (1/temp)); u = (xorshift64* >> 40) * 2^-24
+//   1 - topp <= 1e-5 : walk the full CDF until cum >= u (else vocab - 1)
+//   otherwise        : keep p >= max_p * (1 - topp), walk the kept CDF until
+//                      cum >= u * kept_sum (else the last kept index)
+// ----------------------------------------------------------------------------
+FUNC(sample_top_p)
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+    str     d8, [sp, #-16]!
+    mov     x19, x0                     // logits
+    mov     x20, x1                     // probs
+    mov     x21, x2                     // vocab
+    mov     x22, x3                     // &rng_state
+    fmov    s8, s1                      // topp
+    fmov    s2, #1.0
+    fdiv    s2, s2, s0                  // inv_temp
+    mov     x9, #0
+1:  add     x10, x9, #4
+    cmp     x10, x21
+    b.hi    2f
+    add     x11, x19, x9, lsl #2
+    ldr     q3, [x11]
+    fmul    v3.4s, v3.4s, v2.s[0]
+    add     x11, x20, x9, lsl #2
+    str     q3, [x11]
+    mov     x9, x10
+    b       1b
+2:  cmp     x9, x21
+    b.hs    3f
+    ldr     s3, [x19, x9, lsl #2]
+    fmul    s3, s3, s2
+    str     s3, [x20, x9, lsl #2]
+    add     x9, x9, #1
+    b       2b
+3:  mov     x0, x20
+    mov     x1, x21
+    bl      _softmax
+    // xorshift64* -> u in [0, 1)
+    ldr     x9, [x22]
+    eor     x9, x9, x9, lsr #12
+    eor     x9, x9, x9, lsl #25
+    eor     x9, x9, x9, lsr #27
+    str     x9, [x22]
+    movz    x10, #0xDD1D
+    movk    x10, #0x4F6C, lsl #16
+    movk    x10, #0xF491, lsl #32
+    movk    x10, #0x2545, lsl #48
+    mul     x9, x9, x10
+    lsr     x9, x9, #40                 // top 24 bits
+    scvtf   s0, w9
+    ADDR    x10, Lsample_k
+    ldp     s1, s4, [x10]               // 2^-24, 1e-5
+    fmul    s0, s0, s1                  // u
+    fmov    s5, #1.0
+    fsub    s5, s5, s8                  // 1 - topp
+    fcmp    s5, s4
+    b.ls    Lstp_full
+    // max prob (scalar, in order)
+    ldr     s3, [x20]
+    mov     x9, #1
+4:  cmp     x9, x21
+    b.hs    5f
+    ldr     s7, [x20, x9, lsl #2]
+    fmax    s3, s3, s7
+    add     x9, x9, #1
+    b       4b
+5:  ldr     s1, [x10, #8]               // f_min_p = 1.0 (kept for parity)
+    fmul    s3, s3, s1
+    fmul    s3, s3, s5                  // threshold = max_p * (1 - topp)
+    movi    d6, #0
+    mov     x9, #0
+6:  cmp     x9, x21
+    b.hs    7f
+    ldr     s7, [x20, x9, lsl #2]
+    fcmp    s7, s3
+    b.mi    61f
+    fadd    s6, s6, s7
+61: add     x9, x9, #1
+    b       6b
+7:  fmul    s0, s0, s6                  // target = u * kept_sum
+    movi    d6, #0
+    mov     x9, #0
+    mov     x2, #0                      // last kept index
+8:  cmp     x9, x21
+    b.hs    9f
+    ldr     s7, [x20, x9, lsl #2]
+    fcmp    s7, s3
+    b.mi    81f
+    mov     x2, x9
+    fadd    s6, s6, s7
+    fcmp    s6, s0
+    b.ge    Lstp_ret
+81: add     x9, x9, #1
+    b       8b
+9:  mov     x9, x2
+    b       Lstp_ret
+Lstp_full:
+    movi    d6, #0
+    mov     x9, #0
+10: cmp     x9, x21
+    b.hs    11f
+    ldr     s7, [x20, x9, lsl #2]
+    fadd    s6, s6, s7
+    fcmp    s6, s0
+    b.ge    Lstp_ret
+    add     x9, x9, #1
+    b       10b
+11: sub     x9, x21, #1
+Lstp_ret:
+    mov     x0, x9
+    ldr     d8, [sp], #16
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
 // ============================================================================
     .section __TEXT,__const
     .p2align 4
+Lsample_k:
+    .float  5.960464477539063e-8, 1.0e-5, 1.0, 0.0   // 2^-24, f_tiny, f_min_p
 Lexpf_k:
     .float  -87.33654, 88.0, 1.44269504088896341, 0.693359375
     .float  -2.12194440e-4, 0.5, 0.16666666666666666, 0.041666666666666664

@@ -36,6 +36,33 @@
 | M2 | Phase 01 原生 CLI：GGUF/`.asmbin` 載入、執行緒池、tokenizer、聊天迴圈、GQA attention | 提示詞 token ID 與參考完全相同；第一個 token 的 logits 餘弦相似度 ≥ 0.9999，top-10 相同；greedy 輸出前 N 個 token 一致。若要求逐 token 完全一致，需另做 FP32 啟動值的 Q8_0 kernel（見下方說明） |
 | M3 | Metal 路徑：先跑煙霧 kernel（`out[tid] = tid*3 + base`），再做最小解碼集 | GPU 與 CPU 的 logits 一致，argmax 相同 |
 | M4 | 移植 `00-engine/runtime`（HTTP/JSON/scheduler）與 Phase 03 訓練器 | `test_server.py`、`test_reference.py`、`verify_train_ref.py` 通過 |
+| M5 | 在 macOS 上直接跑 Qwen3 全系列：取樣、0.6B/1.7B/4B/8B、Q4、GGUF 直接載入、CPU 批次 prefill、接上 HTTP server | 每個尺寸 `verify_ref.py --compare-asm`（`--exact`）greedy 全部一致；`--gpu` 與 CPU `--exact` token 一致；同一模型的 GGUF 與 `.asmbin` 輸出相同；`asm-llm-server --engine` 用真模型回答 |
+| M6 | Qwen3.5（Gated DeltaNet + gated attention 混合架構）：先 CPU、再 Metal；延伸到 35B-A3B MoE | Qwen3.5-2B 對 `scripts/qwen35/ref_numpy.py` / `golden_2b.json` greedy 一致；Metal 與 CPU token 一致 |
+
+## 與 llm.asm 對照（2026-12-06）
+
+目標：在 macOS 上直接跑 Qwen，不需要 Linux、x86 或 NVIDIA。上游能跑的 Qwen 跟 07 目前的狀態：
+
+| 能力 | 上游（x86 / RTX） | 07 macOS | 歸屬 |
+|---|---|---|---|
+| Qwen3-0.6B Q8_0 `.asmbin` v1/v2 | 01 CPU | CPU + Metal 完成 | M2/M3 |
+| Qwen3-1.7B / 4B（tied embedding） | 01（`export_weights.py`） | loader 應該能吃，但沒跑過 | M5 |
+| Qwen3-8B（untied `lm_head`） | 01 | loader 拒絕（`-6`） | M5 |
+| Q4_0 / Q4_K（`.asmbin` v4） | 01 | CPU kernel 有（M1），loader 不支援，Metal 沒有 | M5 |
+| temperature / top-p 取樣 | 01 `--temp/--topp/--seed` | 完成（M5.1） | M5 |
+| CPU 批次 prefill | 01 | 逐 token | M5 |
+| GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | 無 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
+| OpenAI 相容 HTTP 服務 | server + 外部 adapter | server 已移植（M4），沒有接真引擎的 adapter | M5 |
+| Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | 無 | M6 |
+| Qwen3.5 / Qwen4 35B-A3B MoE | 00-engine（SM86 SASS） | 無 | M6 延伸（Q4_K_M 約 20.5 GiB，32 GB 統一記憶體勉強放得下） |
+
+M5 的順序：
+1. M5.1 取樣：`_sample_top_p`（照 `shared/math.asm`）+ `--temp/--topp/--seed`，預設值同 01；取樣時 `--gpu` 不走 GPU argmax 的管線化解碼
+2. M5.2 更大的 Qwen3：1.7B、4B 實測；loader 支援 untied `lm_head`（8B，Q8_0 約 8.7 GB）
+3. M5.3 Q4：loader 支援 `.asmbin` v4（Q4_0 / Q4_K），接上 M1 的 NEON kernel；Metal Q4 matvec
+4. M5.4 CPU 批次 prefill（`matmul_q8_0_batch_range`）
+5. M5.5 GGUF：直接讀官方 `Qwen/Qwen3-*-GGUF` 的 Q8_0（載入時把 34 byte 交錯的 block 重排成 row-split），tokenizer 從 GGUF metadata 建 merge 表；Q4_K_M 會混用 Q6_K，需要另做 Q6_K kernel
+6. M5.6 服務：照 `engine_abi.inc` 做 `--engine` adapter 模式，`asm-llm-server` 直接用真模型回答
 
 ## 進度
 
@@ -165,8 +192,11 @@
   - 其他 OS 差異：`fstat` 只把 `st_size` 搬到 Linux `struct stat` 的位置（offset 48）；`sched_getaffinity` → `sysconf(_SC_NPROCESSORS_ONLN)`；`ioctl(TCGETS)` → `isatty`；`open`/`mkdir` 走 libSystem。`cvttsd2si` 溢位時 x86 得到 INT64_MIN、ARM `fcvtzs` 會飽和，有用到的地方都補回 x86 的結果。橫幅文字改成 AArch64/NEON（TUI 標題寬度跟著改），其餘輸出逐字相同
   - 驗證：原版 `scripts/verify_train_ref.py`（PyTorch CPU）一字不改：step 0 loss 差 0、每個 tensor 的梯度 max_abs ≤ 4.5e-8、cos = 1.0、10 步 AdamW 後權重差 1.55e-6、`-t 1` / `-t 8` / `-t 16` 逐位元相同（x86 上游的數字是 4.8e-7 / 3.4e-8 / 6.2e-6）；numpy 版 `verify_train_np.py` 也全部通過。已掛進 `make test`（`make test-train`，需要 `data/tinyshakespeare.txt` 與 torch）
   - 速度（M1 Pro，預設 L=6 D=192 B=16 T=128）：`-t 1` 2,751 tok/s、`-t 8` 16,388 tok/s（6.0 倍）。執行緒池的自旋次數照 x86 原樣，ARM 的 `yield` 比 x86 `pause` 短很多，所以很小的工作量會比較快進入睡眠路徑；沒有重新調
+- **M5.1 取樣**（2026-12-06）：`kernels/math.S` 新增 `_sample_top_p`（逐行照 `shared/math.asm`：`logits × (1/temp)` → softmax → xorshift64* 取高 24 bit 當 u → `1 − topp ≤ 1e-5` 走完整 CDF，否則只留 `p ≥ max_p·(1 − topp)` 再按比例取），CLI 加 `--temp/--topp/--seed`，預設值同 01（0 = greedy、0.95、42），`engine/io.S` 加 `_parse_f32`（同 x86 的 double 累加）
+  - 取樣時 `--gpu` 不走 GPU argmax 的管線化解碼（每個 token 都要把 logits 拿回 CPU）；greedy 仍走管線
+  - 驗證：`make test-sample`（`tests/test_sample.py`）在 vocab 3 / 5 / 37 / 1000 / 151,936 上：RNG 狀態與 xorshift64* 完全相同、每個 token 跟「在 kernel 自己的 probs 上重放選取規則」完全一致（0 個不同）、probs 對 float64 softmax 的誤差 ≤ 2e-5、多次抽樣的分布與保留後重新正規化的機率一致（TV < 0.08）
+  - 端到端（Qwen3-0.6B）：`--temp 0` 與預設 greedy 相同；同一個 seed 每次結果相同、不同 seed 不同；`--gpu` 取樣的 token 跟 CPU `--exact` 完全相同（3 組設定）；`make verify`（greedy 對參考、GPU == CPU）照樣全部通過
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
-  - `sample_top_p`（temperature 取樣）：推論 CLI 還沒有；訓練器用的 x86 慣例版本在 `train/sys.S`
   - `matmul_q8_0_batch_range`（CPU 批次 prefill）：CPU 的 prefill 仍逐 token 做，GPU 已在 M3.1 完成
   - Q4_0 / Q4_K 模型（`.asmbin` v4）：kernel 已在 M1 完成，loader 還不支援 v4
   - GGUF 載入
