@@ -208,9 +208,11 @@ Lrun_turn:
     ADDR    x9, _g_dump_layers_fd
     ldr     x9, [x9]
     cbnz    x9, 33f
-    ADDR    x9, _g_wq4
-    ldr     w9, [x9]
-    cbnz    w9, 33f
+    GM      x9                          // Q4 model: per-token (batch kernel is Q8_0 only)
+    ldr     x10, [x9, #M_Q4G]
+    ldr     x11, [x9, #M_Q4E]
+    orr     x10, x10, x11
+    cbnz    x10, 33f
     mov     x26, #0                     // tokens done
 34: sub     x2, x25, x26
     mov     x9, #CPU_PB
@@ -696,7 +698,19 @@ Largs_done:
     mov     x10, #PROBS_MAX
     cmp     x9, x10
     b.hi    Lvocab_big
-    ADDR    x9, _g_use_gpu
+    // Q4 (.asmbin v4) runs only in the default Q8-activation mode, as x86 FAST_Q8
+    GM      x9
+    ldr     x10, [x9, #M_Q4G]
+    ldr     x11, [x9, #M_Q4E]
+    orr     x10, x10, x11
+    cbz     x10, 1f
+    ADDR    x9, _g_exact
+    ldr     w9, [x9]
+    ADDR    x10, _g_use_gpu
+    ldr     x10, [x10]
+    orr     x9, x9, x10
+    cbnz    x9, Lq4_mode
+1:  ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 2f
     bl      _gpu_check
@@ -822,6 +836,12 @@ Lusage_err:
     bl      _put_str
     mov     w0, #1
     b       Lmain_ret
+Lq4_mode:
+    mov     x0, #2
+    ADDR    x1, s_err_q4mode
+    bl      _put_str
+    mov     w0, #2
+    b       Lmain_ret
 Lvocab_big:
     mov     x0, #2
     ADDR    x1, s_err_vocab
@@ -863,6 +883,7 @@ f_dump:     .asciz "--dump-logits"
 f_ptoks:    .asciz "--print-tokens"
 f_exact:    .asciz "--exact"
 f_gpu:      .asciz "--gpu"
+s_err_q4mode: .asciz "error: Q4 models (.asmbin v4) run in the default mode only (no --exact, no --gpu yet)\n"
 s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
 f_dumph:    .asciz "--dump-hidden"
 f_dumpl:    .asciz "--dump-layers"
@@ -903,10 +924,10 @@ s_think_on: .asciz "[mode] think=1\n"
 s_think_off: .asciz "[mode] think=0\n"
 s_e1:       .asciz "error: cannot open the model file\n"
 s_e2:       .asciz "error: model file is shorter than its header says (truncated?)\n"
-s_e3:       .asciz "error: not an .asmbin v1/v2 model (bad magic or version)\n"
+s_e3:       .asciz "error: not an .asmbin v1/v2/v4 model (bad magic or version)\n"
 s_e4:       .asciz "error: model header has invalid dimensions\n"
 s_e5:       .asciz "error: out of memory (mmap)\n"
-s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 weights, 2^19 merges (Q4 / v4 not yet)\n"
+s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 or Q4_0 / Q4_K (v4) weights, 2^19 merges\n"
 s_e7:       .asciz "error: a tensor or tokenizer table in the model header lies outside the file\n"
 s_err_empty: .asciz "error: empty prompt\n"
 s_err_ctx:  .asciz "error: prompt does not fit the context (-c)\n"

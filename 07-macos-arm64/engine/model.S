@@ -1,12 +1,17 @@
 // ============================================================================
-// model.S — .asmbin v1/v2 loader (Qwen3, Q8_0 weights), buffers and KV cache.
+// model.S — .asmbin v1/v2/v4 loader (Qwen3; Q8_0, or Q4_0 / Q4_K in v4),
+// buffers and KV cache.
 //
 //   _model_load(const char *path, u64 ctx_len /* 0 = header max_seq_len */)
-//       -> x0 = 0 ok | -1 open | -2 short/truncated | -3 not ASML v1/v2
+//       -> x0 = 0 ok | -1 open | -2 short/truncated | -3 not ASML v1/v2/v4
 //                    | -4 bad dims | -5 out of memory
-//                    | -6 unsupported variant (Q4/v4 or unknown flags, no QK-norm,
+//                    | -6 unsupported variant (unknown flags, no QK-norm,
 //                         tied flag != (lm_head offset == 0), merge table not
-//                         2^19 slots, small vocab)
+//                         2^19 slots, small vocab; v4: no fp16 scales, no Q4
+//                         flag, Q4_K without Q4 layers, q|k|v or gate|up only
+//                         partly Q4, Q4 K not a multiple of 64 / 256, Q4
+//                         embedding with an untied head)
+// v4 rules follow shared/transformer.asm model_init / model_check (x86).
 //                    | -7 a tensor or tokenizer table lies outside the file
 // Weights are mmap'd read-only and used in place. Activation buffers and the
 // KV cache are anonymous mappings (zero, committed lazily as they are touched).
@@ -120,9 +125,12 @@ FUNC(model_load)
     cmp     w9, w10
     b.ne    Lload_ever
     ldr     w9, [x22, #H_VERSION]
+    cmp     w9, #4
+    b.eq    2f                          // v4 (Q4): flags checked below
     sub     w10, w9, #1
     cmp     w10, #1
-    b.hi    Lload_ever                  // version must be 1 or 2
+    b.hi    Lload_ever                  // version must be 1, 2 or 4
+2:
     ldr     x10, [x22, #H_FILESIZE]
     cmp     x10, x21
     b.hi    Lload_eshort
@@ -165,11 +173,63 @@ FUNC(model_load)
 
     // ---- supported variant: Qwen3, tied Q8_0 embedding, QK-norm, 2^19 merges ----
     ldr     w9, [x22, #H_FLAGS]
-    tst     w9, #~(FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16)
-    b.ne    Lload_eunsup                // Q4 (v4) or unknown flag bits
-    tst     w9, #FLAG_QK_NORM
+    tst     w9, #~(FLAG_TIED_EMB | FLAG_QK_NORM | FLAG_FP16 | FLAG_Q4_LAYERS | FLAG_Q4_EMBED | FLAG_Q4K)
+    b.ne    Lload_eunsup                // unknown flag bits
+    // ---- Q4 (v4 only): M_Q4G groups, M_Q4T type, M_Q4E embedding ----
+    str     xzr, [x19, #M_Q4G]
+    str     xzr, [x19, #M_Q4T]
+    str     xzr, [x19, #M_Q4E]
+    ldr     w10, [x22, #H_VERSION]
+    cmp     w10, #4
+    b.eq    3f
+    tst     w9, #(FLAG_Q4_LAYERS | FLAG_Q4_EMBED | FLAG_Q4K)
+    b.ne    Lload_eunsup                // Q4 flags need v4
+    b       4f
+3:  tst     w9, #FLAG_FP16
+    b.eq    Lload_eunsup                // Q4 always uses fp16 block scales
+    tst     w9, #(FLAG_Q4_LAYERS | FLAG_Q4_EMBED)
+    b.eq    Lload_eunsup                // v4 without any Q4 tensor
+    mov     x10, #1                     // Q4_0
+    tst     w9, #FLAG_Q4K
+    b.eq    5f
+    tst     w9, #FLAG_Q4_LAYERS
+    b.eq    Lload_eunsup                // Q4_K with no Q4 layers
+    mov     x10, #2                     // Q4_K
+5:  str     x10, [x19, #M_Q4T]
+    tst     w9, #FLAG_Q4_EMBED
+    cset    x10, ne
+    str     x10, [x19, #M_Q4E]
+    tst     w9, #FLAG_Q4_LAYERS
+    b.eq    4f
+    ldr     w11, [x22, #H_Q4MASK]
+    ands    w11, w11, #0x7F
+    mov     w12, #0x7F
+    csel    w11, w12, w11, eq           // 0 = all seven
+    mov     x13, #0                     // groups
+    and     w12, w11, #0x07             // q|k|v: all or none
+    cbz     w12, 6f
+    cmp     w12, #0x07
+    b.ne    Lload_eunsup
+    orr     x13, x13, #Q4G_QKV
+6:  tst     w11, #0x08
+    b.eq    7f
+    orr     x13, x13, #Q4G_O
+7:  and     w12, w11, #0x30             // gate|up: all or none
+    cbz     w12, 8f
+    cmp     w12, #0x30
+    b.ne    Lload_eunsup
+    orr     x13, x13, #Q4G_GU
+8:  tst     w11, #0x40
+    b.eq    9f
+    orr     x13, x13, #Q4G_DOWN
+9:  str     x13, [x19, #M_Q4G]
+4:  tst     w9, #FLAG_QK_NORM
     b.eq    Lload_eunsup
-    and     w10, w9, #FLAG_TIED_EMB     // tied <=> no separate lm_head (Qwen3-8B: untied)
+    tst     w9, #FLAG_Q4_EMBED
+    b.eq    1f
+    tst     w9, #FLAG_TIED_EMB
+    b.eq    Lload_eunsup                // a Q4 embedding needs a tied head
+1:  and     w10, w9, #FLAG_TIED_EMB     // tied <=> no separate lm_head (Qwen3-8B: untied)
     ldr     x9, [x22, #H_OFF_LMHEAD]
     cmp     x9, #0
     cset    w11, eq
@@ -217,6 +277,31 @@ FUNC(model_load)
     cmp     x12, x11
     b.hi    Lload_edim
 
+    // ---- Q4: K of every Q4 tensor a multiple of 64 (Q4_0) / 256 (Q4_K) ----
+    ldr     x9, [x19, #M_Q4G]
+    ldr     x10, [x19, #M_Q4T]
+    cmp     x10, #2
+    mov     x11, #63
+    mov     x16, #255
+    csel    x11, x16, x11, eq
+    mov     x16, #(Q4G_QKV | Q4G_GU)    // K = dim
+    tst     x9, x16
+    b.eq    1f
+    tst     x23, x11
+    b.ne    Lload_eunsup
+1:  tst     x9, #Q4G_O                  // K = q_dim
+    b.eq    2f
+    tst     x12, x11
+    b.ne    Lload_eunsup
+2:  tst     x9, #Q4G_DOWN               // K = hidden
+    b.eq    3f
+    tst     x24, x11
+    b.ne    Lload_eunsup
+3:  ldr     x9, [x19, #M_Q4E]           // embedding: always Q4_0
+    cbz     x9, 4f
+    tst     x23, #63
+    b.ne    Lload_eunsup
+4:
     // ---- range checks: every table read below lies inside the file (x21) ----
 .macro INFILE base, len
     adds    x9, \base, \len
@@ -280,11 +365,34 @@ FUNC(model_load)
     str     x9, [x19, #M_FNORM]
 
     // ---- per-layer tensor offsets (same order as scripts/verify_ref.py) ----
+    // row strides: Q8_0 K + K/16 (v1: K + K/8); Q4_0 / Q4_K K/2 + K/16
     ldr     x26, [x19, #M_FP16]
-    RSTRIDE x14, x23, x26               // rs(dim)
-    str     x14, [x19, #M_EMB_RS]
+    str     x27, [sp, #-16]!            // x27 = requested ctx; reused for the mask
+    ldr     x27, [x19, #M_Q4G]
+    RSTRIDE x14, x23, x26               // rs(dim), Q8
+    lsr     x9, x23, #1
+    add     x9, x9, x23, lsr #4         // rs(dim), Q4
+    ldr     x10, [x19, #M_Q4E]
+    cmp     x10, #0
+    csel    x10, x9, x14, ne
+    str     x10, [x19, #M_EMB_RS]       // embedding / tied head
+    tst     x27, #Q4G_QKV
+    csel    x16, x9, x14, ne            // rs for q, k, v
+    tst     x27, #Q4G_GU
+    csel    x17, x9, x14, ne            // rs for gate, up
+    stp     x16, x17, [sp, #-16]!
     RSTRIDE x15, x12, x26               // rs(qdim)
+    lsr     x9, x12, #1
+    add     x9, x9, x12, lsr #4
+    tst     x27, #Q4G_O
+    csel    x15, x9, x15, ne
     RSTRIDE x20, x24, x26               // rs(hidden)
+    lsr     x9, x24, #1
+    add     x9, x9, x24, lsr #4
+    tst     x27, #Q4G_DOWN
+    csel    x20, x9, x20, ne
+    ldp     x16, x17, [sp], #16
+    ldr     x27, [sp], #16
     lsl     x9, x23, #2                 // q_norm = dim*4
     str     x9, [x19, #M_L_QN]
     add     x9, x9, x25, lsl #2
@@ -298,12 +406,12 @@ FUNC(model_load)
     str     x9, [x19, #\field]
     madd    x9, \rows, \rs, x9
 .endm
-    NEXTMAT M_L_Q, x12, x14
-    NEXTMAT M_L_K, x13, x14
-    NEXTMAT M_L_V, x13, x14
+    NEXTMAT M_L_Q, x12, x16
+    NEXTMAT M_L_K, x13, x16
+    NEXTMAT M_L_V, x13, x16
     NEXTMAT M_L_O, x23, x15
-    NEXTMAT M_L_G, x24, x14
-    NEXTMAT M_L_U, x24, x14
+    NEXTMAT M_L_G, x24, x17
+    NEXTMAT M_L_U, x24, x17
     NEXTMAT M_L_D, x23, x20
     ldr     x10, [x19, #M_LSTRIDE]
     cmp     x9, x10
@@ -311,9 +419,10 @@ FUNC(model_load)
     // embedding, layers, final norm inside the file
     ldr     x10, [x22, #H_OFF_EMBED]
     ldr     x11, [x19, #M_VOCAB]
-    umulh   x12, x11, x14
+    ldr     x16, [x19, #M_EMB_RS]
+    umulh   x12, x11, x16
     cbnz    x12, Lload_erange
-    mul     x12, x11, x14
+    mul     x12, x11, x16
     INFILE  x10, x12
     ldr     x10, [x22, #H_OFF_LAYERS]
     ldr     x11, [x19, #M_NL]

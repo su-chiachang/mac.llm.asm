@@ -16,7 +16,7 @@ ENGINE  := $(BUILD)/model.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
      $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
      $(BUILD)/test_sample
@@ -102,6 +102,28 @@ $(SYNTH)/%.asmbin: tests/make_synth.py
 	mkdir -p $(SYNTH)
 	$(PY) tests/make_synth.py --out $(SYNTH)/$*-hf --shape $* $(if $(filter u256,$*),--untied)
 	$(PY) $(REPO)/scripts/export_weights.py --model-dir $(SYNTH)/$*-hf --out $@
+# M5.3 Q4 (.asmbin v4): export Qwen3-0.6B (BF16 checkpoint in Q4SRC) as Q4_0, Q4_K
+# (imatrix), mixed Q4/Q8 groups, Q4_0 embedding / tied head (with Q4_0 and with
+# Q4_K layers, and with Q8_0 layers); each against tests/verify_q4.py (NumPy
+# Q4 x Q8_0-activation reference), then the loader's v4 rules.
+Q4SRC ?= $(REPO)/models/qwen3-0.6b-bf16
+Q4DIR := $(BUILD)/q4
+Q4_VARIANTS := q4_0 q4_k q4_0_keep_qkv_o q4_0_emb q4_k_emb_keep_down q8_emb_q4
+Q4ARGS_q4_0 := --quant q4_0
+Q4ARGS_q4_k := --quant q4_k --imatrix $(REPO)/scripts/imatrix/qwen3-0.6b.npz
+Q4ARGS_q4_0_keep_qkv_o := --quant q4_0 --q8-keep qkv,o
+Q4ARGS_q4_0_emb := --quant q4_0 --embed-quant q4_0
+Q4ARGS_q4_k_emb_keep_down := --quant q4_k --embed-quant q4_0 --q8-keep down
+Q4ARGS_q8_emb_q4 := --embed-quant q4_0
+$(Q4DIR)/%.asmbin:
+	mkdir -p $(Q4DIR)
+	$(PY) $(REPO)/scripts/export_weights.py --model-dir $(Q4SRC) --out $@ $(Q4ARGS_$*) > /dev/null
+verify-q4: $(BUILD)/llm-asm $(Q4_VARIANTS:%=$(Q4DIR)/%.asmbin)
+	set -e; for v in $(Q4_VARIANTS); do for t in 1 $(THREADS); do echo "== $$v -t $$t"; \
+	  $(PY) tests/verify_q4.py $(BUILD)/llm-asm --model $(Q4DIR)/$$v.asmbin --threads $$t; done; done
+	$(PY) tests/test_q4_loader.py $(BUILD)/llm-asm --q4 $(Q4DIR)/q4_0.asmbin \
+	    --q4emb $(Q4DIR)/q4_0_emb.asmbin --q8 $(MODEL)
+
 verify-synth: $(BUILD)/llm-asm $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
 	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact
 	printf '#!/bin/sh\nexec "%s" --gpu "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-gpu

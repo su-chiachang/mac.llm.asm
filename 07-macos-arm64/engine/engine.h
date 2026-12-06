@@ -33,6 +33,10 @@
 #define FLAG_TIED_EMB 1
 #define FLAG_QK_NORM  2
 #define FLAG_FP16     4
+#define FLAG_Q4_LAYERS 8   // v4: Q4 layer projections (mask at H_Q4MASK)
+#define FLAG_Q4_EMBED 16   // v4: tied embedding / LM head is Q4_0
+#define FLAG_Q4K      32   // v4: the Q4 projections use Q4_K
+#define H_Q4MASK     120   // v4 u32: bit i = projection q,k,v,o,gate,up,down is Q4 (0 = all)
 
 // --- context _g_m ---
 #define M_MM        0     // mmap base
@@ -113,7 +117,14 @@
 #define M_BIDS      552   // [B] u32 token ids
 #define M_TOKS      560   // --gpu: 4 u32 token slots, pipelined decode (pos & 3)
 #define M_HEAD      568   // ptr: LM head (= M_EMB when tied; Qwen3-8B: untied), row stride M_EMB_RS
+#define M_Q4G       576   // Q4 projection groups: Q4G_QKV | Q4G_O | Q4G_GU | Q4G_DOWN (0 = all Q8_0)
+#define M_Q4T       584   // weight type of the Q4 projections: 1 = Q4_0, 2 = Q4_K
+#define M_Q4E       592   // 1 = embedding / tied LM head is Q4_0
 #define M_SIZEOF    640
+#define Q4G_QKV     1
+#define Q4G_O       2
+#define Q4G_GU      4
+#define Q4G_DOWN    8
 
 // GPU attention split (kernels/gpu.metal attn_part / attn_merge)
 #define GPU_NP      16    // max parts per (token, head), decode

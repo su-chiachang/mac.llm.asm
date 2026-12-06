@@ -27,6 +27,31 @@
     bl      _par_matmul
 .endm
 
+// weight type of the next layer matmul group (x86 SET_WQ4): Q4 type if the
+// group is in M_Q4G, else 0 = Q8_0. Set before every group so a Q4 type never
+// leaks into a Q8_0 group (files exported with --q8-keep mix both).
+.macro SETWT grp
+    ldr     x9, [x19, #M_Q4G]
+    ldr     x0, [x19, #M_Q4T]
+    tst     x9, #\grp
+    csel    x0, x0, xzr, ne
+    bl      _matmul_set_wq4
+.endm
+// LM head: Q4_0 when the (tied) embedding is Q4_0, else Q8_0
+.macro SETWT_HEAD
+    ldr     x0, [x19, #M_Q4E]
+    bl      _matmul_set_wq4
+.endm
+// embedding row x0 -> x1 (dim x2): Q8_0, or Q4_0 when M_Q4E
+.macro EMBROW
+    ldr     x9, [x19, #M_Q4E]
+    cbz     x9, 91f
+    bl      _dequant_row_q4_0
+    b       92f
+91: bl      _dequant_row_q8_0
+92:
+.endm
+
 .macro QUANT buf, kf
     ldr     x0, [x19, #\buf]
     ldr     x1, [x19, #\kf]
@@ -95,7 +120,7 @@ FUNC(transformer_forward)
     madd    x0, x0, x10, x9
     ldr     x1, [x19, #M_X]
     ldr     x2, [x19, #M_DIM]
-    bl      _dequant_row_q8_0
+    EMBROW
     // cos/sin for pos
     ldr     x0, [x19, #M_COS]
     ldr     x1, [x19, #M_SIN]
@@ -120,6 +145,7 @@ Lfw_layer:
     ldr     s0, [x19, #M_EPS]
     bl      _rmsnorm
     QUANT   M_XB, M_DIM
+    SETWT   Q4G_QKV
     LMATMUL M_L_Q, M_Q, M_DIM, M_QDIM
     LMATMUL M_L_K, M_K, M_DIM, M_KVDIM
     LMATMUL M_L_V, M_V, M_DIM, M_KVDIM
@@ -143,6 +169,7 @@ Lfw_layer:
     mov     x1, x20
     bl      _par_attn
     QUANT   M_ATT, M_QDIM
+    SETWT   Q4G_O
     LMATMUL M_L_O, M_XB2, M_QDIM, M_DIM
     ldr     x0, [x19, #M_X]
     ldr     x1, [x19, #M_XB2]
@@ -158,6 +185,7 @@ Lfw_layer:
     ldr     s0, [x19, #M_EPS]
     bl      _rmsnorm
     QUANT   M_XB, M_DIM
+    SETWT   Q4G_GU
     LMATMUL M_L_G, M_HB, M_DIM, M_HID
     LMATMUL M_L_U, M_HB2, M_DIM, M_HID
     ldr     x0, [x19, #M_HB]
@@ -165,6 +193,7 @@ Lfw_layer:
     ldr     x2, [x19, #M_HID]
     bl      _silu_mul
     QUANT   M_HB, M_HID
+    SETWT   Q4G_DOWN
     LMATMUL M_L_D, M_XB2, M_HID, M_DIM
     ldr     x0, [x19, #M_X]
     ldr     x1, [x19, #M_XB2]
@@ -192,6 +221,7 @@ Lfw_final:
     ldr     s0, [x19, #M_EPS]
     bl      _rmsnorm
     QUANT   M_X, M_DIM
+    SETWT_HEAD
     ldr     x0, [x19, #M_HEAD]
     ldr     x1, [x19, #M_LOGITS]
     ldr     x2, [x19, #M_DIM]
@@ -303,7 +333,7 @@ FUNC(transformer_forward_batch)
     madd    x0, x0, x10, x9
     ROWP    x1, M_BX, x26, M_DIM
     ldr     x2, [x19, #M_DIM]
-    bl      _dequant_row_q8_0
+    EMBROW
     ldr     x9, [x19, #M_HD]
     lsr     x9, x9, #1
     mul     x9, x9, x26
@@ -462,6 +492,7 @@ Lfb_final:
     ldr     s0, [x19, #M_EPS]
     bl      _rmsnorm
     QUANT   M_X, M_DIM
+    SETWT_HEAD
     ldr     x0, [x19, #M_HEAD]
     ldr     x1, [x19, #M_LOGITS]
     ldr     x2, [x19, #M_DIM]
