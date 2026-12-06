@@ -1,7 +1,9 @@
 // ============================================================================
 // forward_gpu.S — the Qwen3 decoder forward pass on Metal (--gpu). Same op
 // order as engine/forward.S / scripts/verify_ref.py; numerics = CPU --exact
-// (Q8_0 weights x FP32 activations). All buffers are the CPU ones, wrapped
+// (Q8_0 weights x FP32 activations). Q4 models (.asmbin v4): each projection
+// group, the embedding and the LM head use the matching Q8_0 / Q4_0 / Q4_K
+// kernel (GWT / GPIPE), Q4 x FP32 (reference: tests/verify_q4.py --f32-act). All buffers are the CPU ones, wrapped
 // with newBufferWithBytesNoCopy at load time (unified memory, no copies).
 //
 //   _gpu_check() -> 0 | -1     model shapes the Metal kernels support
@@ -51,14 +53,31 @@
     mov     x1, #\idx
     bl      _gpu_u32
 .endm
+// x10 = weight type of projection group grp: 0 Q8_0, else M_Q4T (1 Q4_0, 2 Q4_K)
+.macro GWT grp
+    ldr     x9, [x19, #M_Q4G]
+    ldr     x10, [x19, #M_Q4T]
+    tst     x9, #\grp
+    csel    x10, x10, xzr, ne
+.endm
+// x0 = pipeline for weight type x10 (clobbers x16)
+.macro GPIPE p8, p40, p4k
+    mov     x0, #\p8
+    cmp     x10, #1
+    mov     x16, #\p40
+    csel    x0, x16, x0, eq
+    cmp     x10, #2
+    mov     x16, #\p4k
+    csel    x0, x16, x0, eq
+.endm
 // x26 = layer base + per-layer offset field
 .macro LAYW field
     ldr     x9, [x19, #\field]
     add     x26, x23, x9
 .endm
 // out = W in, W at layer offset field (rows rf, cols kf);
-// pipe GP_MVADD: out = out + W in (residual add fused)
-.macro GMV wfield, in, out, kf, rf, pipe=GP_MATVEC
+// add=1: out = out + W in (residual add fused, matvec_*_add); grp: Q4 group
+.macro GMV wfield, in, out, kf, rf, grp, add=0
     LAYW    \wfield
     ARGR    x26, 0
     ARGF    \in, 1
@@ -68,7 +87,12 @@
     ldr     x1, [x19, #\rf]
     add     x1, x1, #(GPU_MV_ROWS - 1)
     lsr     x1, x1, #GPU_MV_SH
-    mov     x0, #\pipe
+    GWT     \grp
+.if \add
+    GPIPE   GP_MVADD, GP_MVADD_Q40, GP_MVADD_Q4K
+.else
+    GPIPE   GP_MATVEC, GP_MATVEC_Q40, GP_MATVEC_Q4K
+.endif
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
 .endm
@@ -94,7 +118,8 @@
     add     x9, x9, #(GPU_MV_ROWS - 1)
     lsr     x9, x9, #GPU_MV_SH
     add     x1, x1, x9, lsl #1
-    mov     x0, #GP_MVQKV
+    GWT     Q4G_QKV
+    GPIPE   GP_MVQKV, GP_MVQKV_Q40, GP_MVQKV_Q4K
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
 .endm
@@ -111,7 +136,8 @@
     ldr     x1, [x19, #M_HID]
     add     x1, x1, #(GPU_MV_ROWS - 1)
     lsr     x1, x1, #GPU_MV_SH
-    mov     x0, #GP_MVGLU
+    GWT     Q4G_GU
+    GPIPE   GP_MVGLU, GP_MVGLU_Q40, GP_MVGLU_Q4K
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
 .endm
@@ -129,7 +155,7 @@
 .endm
 
 // batched: out[c][rows] = in[c][K] W^T, c = x21 tokens
-.macro GMM wfield, in, out, kf, rf
+.macro GMM wfield, in, out, kf, rf, grp
     LAYW    \wfield
     ARGR    x26, 0
     ARGF    \in, 1
@@ -144,7 +170,8 @@
     lsr     x2, x2, #5
     mov     x3, #1
     mov     x4, #128
-    mov     x0, #GP_MATMUL
+    GWT     \grp
+    GPIPE   GP_MATMUL, GP_MATMUL_Q40, GP_MATMUL_Q4K
     bl      _gpu_groups3
 .endm
 // batched x += y over c rows of field nf
@@ -259,7 +286,8 @@ FUNC(gpu_forward)
     ARGR    x26, 0
     ARGF    M_X, 1
     U32F    M_DIM, 2
-    mov     x0, #GP_EMBED
+    ldr     x10, [x19, #M_Q4E]
+    GPIPE   GP_EMBED, GP_EMBED_Q40, GP_EMBED_Q40
     ldr     x1, [x19, #M_DIM]
     mov     x2, #256
     bl      _gpu_threads
@@ -274,7 +302,8 @@ FUNC(gpu_forward)
     ARGF    M_X, 2
     U32F    M_DIM, 3
     U32F    M_EMB_RS, 4
-    mov     x0, #GP_EMBEDB
+    ldr     x10, [x19, #M_Q4E]
+    GPIPE   GP_EMBEDB, GP_EMBEDB_Q40, GP_EMBEDB_Q40
     ldr     x1, [x19, #M_DIM]
     add     x1, x1, #255
     lsr     x1, x1, #8
@@ -335,13 +364,13 @@ Lg_layer:
     mov     x3, #1                      // tokens
     ldr     x4, [x19, #M_QDIM]          // q / out token stride
     bl      Lg_attn
-    GMV     M_L_O, M_ATT, M_X, M_QDIM, M_DIM, GP_MVADD
+    GMV     M_L_O, M_ATT, M_X, M_QDIM, M_DIM, Q4G_O, 1
     // ---- MLP block ----
     LAYW    M_L_PN
     mov     x25, #1
     GRMS    M_X, M_XB, x26, M_DIM, x25, 256
     GGLU
-    GMV     M_L_D, M_HB, M_X, M_HID, M_DIM, GP_MVADD
+    GMV     M_L_D, M_HB, M_X, M_HID, M_DIM, Q4G_DOWN, 1
 
     // debug: x after each layer (--dump-layers) -> flush this command buffer
     ADDR    x9, _g_dump_layers_fd
@@ -376,7 +405,8 @@ Lg_final:
     ldr     x1, [x19, #M_VOCAB]
     add     x1, x1, #(GPU_MV_ROWS - 1)
     lsr     x1, x1, #GPU_MV_SH
-    mov     x0, #GP_MATVEC
+    ldr     x10, [x19, #M_Q4E]          // LM head: Q4_0 with a Q4_0 (tied) embedding
+    GPIPE   GP_MATVEC, GP_MATVEC_Q40, GP_MATVEC_Q4K
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
     cmp     x21, #2
@@ -453,7 +483,8 @@ Lp_chunk:
     ARGF    M_BX, 2
     U32F    M_DIM, 3
     U32F    M_EMB_RS, 4
-    mov     x0, #GP_EMBEDB
+    ldr     x10, [x19, #M_Q4E]
+    GPIPE   GP_EMBEDB, GP_EMBEDB_Q40, GP_EMBEDB_Q40
     ldr     x1, [x19, #M_DIM]
     add     x1, x1, #255
     lsr     x1, x1, #8
@@ -471,9 +502,9 @@ Lp_layer:
     b.hs    Lp_final
     // ---- attention block ----
     GRMS    M_BX, M_BXB, x23, M_DIM, x21, 256
-    GMM     M_L_Q, M_BXB, M_BQ, M_DIM, M_QDIM
-    GMM     M_L_K, M_BXB, M_BK, M_DIM, M_KVDIM
-    GMM     M_L_V, M_BXB, M_BV, M_DIM, M_KVDIM
+    GMM     M_L_Q, M_BXB, M_BQ, M_DIM, M_QDIM, Q4G_QKV
+    GMM     M_L_K, M_BXB, M_BK, M_DIM, M_KVDIM, Q4G_QKV
+    GMM     M_L_V, M_BXB, M_BV, M_DIM, M_KVDIM, Q4G_QKV
     LAYW    M_L_QN
     ldr     x9, [x19, #M_NH]
     mul     x25, x9, x21
@@ -513,13 +544,13 @@ Lp_layer:
     ldr     x4, [x19, #M_QDIM]
     ldr     x5, [x19, #M_BATT]
     bl      Lg_attn
-    GMM     M_L_O, M_BATT, M_BXB2, M_QDIM, M_DIM
+    GMM     M_L_O, M_BATT, M_BXB2, M_QDIM, M_DIM, Q4G_O
     GADDB   M_BX, M_BXB2, M_DIM
     // ---- MLP block ----
     LAYW    M_L_PN
     GRMS    M_BX, M_BXB, x26, M_DIM, x21, 256
-    GMM     M_L_G, M_BXB, M_BHB, M_DIM, M_HID
-    GMM     M_L_U, M_BXB, M_BHB2, M_DIM, M_HID
+    GMM     M_L_G, M_BXB, M_BHB, M_DIM, M_HID, Q4G_GU
+    GMM     M_L_U, M_BXB, M_BHB2, M_DIM, M_HID, Q4G_GU
     ARGF    M_BHB, 0
     ARGF    M_BHB2, 1
     ldr     x25, [x19, #M_HID]
@@ -529,7 +560,7 @@ Lp_layer:
     mov     x1, x25
     mov     x2, #256
     bl      _gpu_threads
-    GMM     M_L_D, M_BHB, M_BXB2, M_HID, M_DIM
+    GMM     M_L_D, M_BHB, M_BXB2, M_HID, M_DIM, Q4G_DOWN
     GADDB   M_BX, M_BXB2, M_DIM
     ldr     x9, [x19, #M_LSTRIDE]
     add     x23, x23, x9
@@ -567,7 +598,8 @@ Lp_final:
     ldr     x1, [x19, #M_VOCAB]
     add     x1, x1, #(GPU_MV_ROWS - 1)
     lsr     x1, x1, #GPU_MV_SH
-    mov     x0, #GP_MATVEC
+    ldr     x10, [x19, #M_Q4E]          // LM head: Q4_0 with a Q4_0 (tied) embedding
+    GPIPE   GP_MATVEC, GP_MATVEC_Q40, GP_MATVEC_Q4K
     mov     x2, #GPU_MV_TG
     bl      _gpu_groups
 3:  bl      Lg_flush

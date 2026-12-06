@@ -48,7 +48,7 @@
 | Qwen3-0.6B Q8_0 `.asmbin` v1/v2 | 01 CPU | CPU + Metal 完成 | M2/M3 |
 | Qwen3-1.7B / 4B（tied embedding） | 01（`export_weights.py`） | 完成，真權重全套 `make verify` 通過（M5.2） | M5 |
 | Qwen3-8B（untied `lm_head`） | 01 | loader 與 CPU/GPU 已支援，用合成權重驗過（M5.2）；真權重未測 | M5 |
-| Q4_0 / Q4_K（`.asmbin` v4） | 01 | CPU 完成（M5.3a，同 x86 只有預設 Q8 啟動值模式）；Metal 沒有 | M5 |
+| Q4_0 / Q4_K（`.asmbin` v4） | 01 | 完成：CPU（M5.3a，同 x86 只有預設 Q8 啟動值模式）與 Metal（M5.3b，Q4 × FP32） | M5 |
 | temperature / top-p 取樣 | 01 `--temp/--topp/--seed` | 完成（M5.1） | M5 |
 | CPU 批次 prefill | 01 | 完成（M5.4） | M5 |
 | GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | 無 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
@@ -221,8 +221,14 @@ M5 的順序：
   - Qwen3-1.7B Q4_0 真權重：cos 0.99973、前 45 個 token 一致。合成的 4B 尺寸模型（隨機權重）Q4_K 與 Q4_0 的誤差跟同一模型的 Q8 檔一樣（max_abs 0.092、cos 0.99979），但隨機權重的 logits 太平，greedy 前綴不適合當門檻（Q8 檔本身也只有 3/32）；只對齊 32 byte 的 Q4 row 已由 `make test-q4` 的 K = 9728 涵蓋
   - `make test`、`make verify`、`make verify-synth` 照舊全部通過
   - 速度（M1 Pro，CPU，128 token）：0.6B Q8 148 → Q4_0 205 / Q4_K 198 / Q4_0 + Q4 embedding 210 tok/s；1.7B Q8 56 → Q4_0 72 tok/s；檔案 0.6B 613 → 403 MB、1.7B 1753 → 1081 MB
+- **M5.3b Q4 模型（Metal）**（2026-12-06）：`gpu.metal` 吃權重的 kernel 全部依權重型別產生：`block_dot<WT>` / `wload16<WT>` / `weight_at<WT>` 處理 Q8_0、Q4_0、Q4_K 三種 row（Q4 的 block b 是第 b/2 個 32 byte group 的第 (b & 1) 個 nibble），`MV_KERNELS` 產生 `matvec_T` / `_add` / `_qkv` / `_glu`，`matmul_w<WT>` 用 `host_name` 實體化成 `matmul_q8` / `matmul_q4_0` / `matmul_q4k`，embedding 多 `embed_q4_0` / `embed_q4_0_b`；共多 12 個 pipeline（`G_PIPES` 放大到 40 格）。`forward_gpu.S` 每組（qkv、o、gate/up、down）用 `GWT` / `GPIPE` 選 pipeline，LM head 與 embedding 看 `M_Q4E`
+  - 數值是 Q4 權重 × FP32 啟動值（跟 Q8 的 `--gpu` = CPU `--exact` 同一套）；CPU 沒有 Q4 `--exact`（x86 也沒有），所以 `--exact` 遇到 Q4 仍拒絕，`--gpu` 可以
+  - 參考：`tests/verify_q4.py --f32-act`（Q4 = 反量化權重 · FP32 x，Q8 = `verify_ref` 的 matvec），門檻同 `verify_ref --compare-asm`：每個 greedy token 相同、cos > 0.99999。Q8 檔當對照：52/52，與原本的 `make verify` 相同
+  - 驗證 `make verify-q4`：6 種 0.6B Q4 檔 `--gpu` 全部 token 一致（cos 0.99999989–1.0000003），約 300 token 的 prompt（跨 GPU prefill chunk）也一致；`--dump-layers`（逐 token、非 pipeline，走 `embed_q4_0`）與 pipeline decode 的 token 相同。`--temp 0.01` 在 Q4_0 embedding 檔偏離 greedy 是正常取樣：那一步 " Often" 與 " often" 在參考裡只差 0.0078，temp 0.01 下後者的機率是前者的 46%
+  - Q8 不變：舊 build（worktree）與新 build 在 Q8 0.6B `--gpu`、212 token prompt + 100 token 的 logits 與 token 逐位元相同；`make test`、`make verify`、`make verify-synth` 全部通過
+  - 速度（M1 Pro，`--gpu`）：decode 0.6B Q8 175 → Q4_0 189 / Q4_K 183 tok/s，1.7B Q8 76 → Q4_0 91 tok/s；572 token prefill 0.6B 1452 → 1561 tok/s、1.7B 646 → 696 tok/s。0.6B 的 GPU decode 受 kernel 啟動開銷限制（M3.5），CPU Q4（205 tok/s）反而比較快
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
-  - Q4 的 Metal 路徑（M5.3b）；Q4 的 CPU 批次 prefill（目前 Q4 prefill 逐 token）
+  - Q4 的 CPU 批次 prefill（目前 Q4 prefill 逐 token）；Metal Q4 matvec 調校（目前每個 lane 讀 32 byte 只用一半）
   - GGUF 載入
   - Qwen3.5 專用：`sigmoid_mul`、`scale_f32`、`conv4_step`、`deltanet_head`。Qwen3.5-2B 是主要目標之一，要用到這些
   - 效能調校：多行並行、prefetch

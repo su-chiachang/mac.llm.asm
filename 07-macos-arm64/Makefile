@@ -105,7 +105,9 @@ $(SYNTH)/%.asmbin: tests/make_synth.py
 # M5.3 Q4 (.asmbin v4): export Qwen3-0.6B (BF16 checkpoint in Q4SRC) as Q4_0, Q4_K
 # (imatrix), mixed Q4/Q8 groups, Q4_0 embedding / tied head (with Q4_0 and with
 # Q4_K layers, and with Q8_0 layers); each against tests/verify_q4.py (NumPy
-# Q4 x Q8_0-activation reference), then the loader's v4 rules.
+# Q4 x Q8_0-activation reference); --gpu (Metal, Q4 x FP32) against the FP32-
+# activation reference (every token, cos > 0.99999), also on a ~300-token prompt
+# (GPU prefill chunks); then the loader's v4 rules.
 Q4SRC ?= $(REPO)/models/qwen3-0.6b-bf16
 Q4DIR := $(BUILD)/q4
 Q4_VARIANTS := q4_0 q4_k q4_0_keep_qkv_o q4_0_emb q4_k_emb_keep_down q8_emb_q4
@@ -120,7 +122,13 @@ $(Q4DIR)/%.asmbin:
 	$(PY) $(REPO)/scripts/export_weights.py --model-dir $(Q4SRC) --out $@ $(Q4ARGS_$*) > /dev/null
 verify-q4: $(BUILD)/llm-asm $(Q4_VARIANTS:%=$(Q4DIR)/%.asmbin)
 	set -e; for v in $(Q4_VARIANTS); do for t in 1 $(THREADS); do echo "== $$v -t $$t"; \
-	  $(PY) tests/verify_q4.py $(BUILD)/llm-asm --model $(Q4DIR)/$$v.asmbin --threads $$t; done; done
+	  $(PY) tests/verify_q4.py $(BUILD)/llm-asm --model $(Q4DIR)/$$v.asmbin --threads $$t; done; \
+	  echo "== $$v --gpu"; \
+	  $(PY) tests/verify_q4.py $(BUILD)/llm-asm --model $(Q4DIR)/$$v.asmbin --f32-act --flag=--gpu; done
+	set -e; P="Summarize in one sentence: $$(printf 'The quick brown fox jumps over the lazy dog near the river bank. %.0s' $$(seq 24))"; \
+	for v in q4_k q4_0_emb; do echo "== $$v --gpu, long prompt"; \
+	  $(PY) tests/verify_q4.py $(BUILD)/llm-asm --model $(Q4DIR)/$$v.asmbin --f32-act --flag=--gpu \
+	    --prompt "$$P" --max-tokens 32; done
 	$(PY) tests/test_q4_loader.py $(BUILD)/llm-asm --q4 $(Q4DIR)/q4_0.asmbin \
 	    --q4emb $(Q4DIR)/q4_0_emb.asmbin --q8 $(MODEL)
 

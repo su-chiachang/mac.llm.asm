@@ -21,7 +21,14 @@ greedy prefix >= 8 tokens. Top-5 is tie-tolerant: at each rank the engine's
 token must have a reference logit within 0.01 of the reference's own pick
 (random-weight test models have near-flat logits, e.g. ranks 5/6 0.0002 apart).
 
+--f32-act (for --gpu: Metal computes Q4 / Q8_0 weights x FP32 activations):
+the reference keeps activations in FP32 (Q8_0 tensors: verify_ref's matvec;
+Q4: W_deq . x), the engine runs with the extra flags given by --flag (e.g.
+--flag=--gpu), and the gate is that of verify_ref --compare-asm against --exact
+/ --gpu: every greedy token equal and cos > 0.99999.
+
 usage: verify_q4.py BIN --model M.asmbin [--prompt P] [--max-tokens N] [--threads T]
+                    [--f32-act] [--flag=F ...]
 """
 import argparse
 import os
@@ -117,8 +124,13 @@ class Q4Model(Q8ActModel):
             assert pos <= self.off_layers + (l + 1) * self.layer_stride, "layer tensors exceed the stride"
             self.layers.append(L)
 
-    @staticmethod
-    def matvec_q8_f32(wq, ws, x):
+    f32_act = False
+
+    def matvec_q8_f32(self, wq, ws, x):
+        if self.f32_act:  # FP32 activations (Metal)
+            if wq.dtype != np.float32:
+                return vr.AsmBinModel.matvec_q8_f32(wq, ws, x)
+            return wq @ x.astype(np.float32)
         if wq.dtype != np.float32:  # Q8_0 tensor: int8 codes + block scales
             return Q8ActModel.matvec_q8_f32(wq, ws, x)
         # Q4 tensor (or the Q4_0 embedding as LM head): W_deq . Q8_0(x)
@@ -146,9 +158,12 @@ def main():
     ap.add_argument("--prompt", default="Explain how a CPU cache works in 3 concise sentences.")
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--threads", type=int, default=1)
+    ap.add_argument("--f32-act", action="store_true")
+    ap.add_argument("--flag", action="append", default=[])
     a = ap.parse_args()
 
     m = Q4Model(a.model)
+    m.f32_act = a.f32_act
     ids = m.format_chat_prompt(a.prompt)
     ref_logits, ref_gen = m.generate_greedy(ids, a.max_tokens)
 
@@ -156,7 +171,7 @@ def main():
         dump = tf.name
     try:
         p = subprocess.run([a.bin, "-m", a.model, "-p", a.prompt, "-n", str(a.max_tokens), "-t", str(a.threads),
-                            "--dump-logits", dump, "--print-tokens"], capture_output=True, check=True)
+                            "--dump-logits", dump, "--print-tokens", *a.flag], capture_output=True, check=True)
         got = np.fromfile(dump, dtype="<f4")
         stderr = p.stderr.decode("utf-8", "replace")  # random-weight models print arbitrary bytes
     finally:
@@ -181,7 +196,10 @@ def main():
     print(f"greedy prefix    : {prefix}/{len(ref_gen)} (asm generated {len(asm_gen)})")
     print("ref text         :", repr(m.decode(ref_gen)[:120]))
     print("\n".join(l for l in stderr.splitlines() if l.startswith("[llm-asm]")))
-    ok = asm_ids == ids and cos > 0.999 and top5 and prefix >= 8
+    if a.f32_act:
+        ok = asm_ids == ids and cos > 0.99999 and asm_gen == ref_gen
+    else:
+        ok = asm_ids == ids and cos > 0.999 and top5 and prefix >= 8
     print("PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

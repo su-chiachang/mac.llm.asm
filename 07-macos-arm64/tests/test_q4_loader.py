@@ -57,12 +57,12 @@ def main():
             good = (p.returncode == 0 and not first) if want is None else (p.returncode != 0 and first.startswith(want))
             ok &= good
             print(f"{'ok  ' if good else 'FAIL'} {name:28s} -> {first or 'loads, rc 0'}")
-    # Q4 runs in the default (Q8 activation) mode only
-    for flag in ("--exact", "--gpu"):
+    # Q4 has no CPU --exact kernel (as x86 FAST_Q8=0); --gpu runs it (Q4 x FP32)
+    for flag, refused in (("--exact", True), ("--gpu", False)):
         p = subprocess.run([a.bin, "-m", a.q4, flag, "-p", "hi", "-n", "1"], capture_output=True)
-        good = p.returncode != 0 and b"Q4 models" in p.stderr
+        good = (p.returncode != 0 and b"Q4 models" in p.stderr) if refused else p.returncode == 0
         ok &= good
-        print(f"{'ok  ' if good else 'FAIL'} Q4 refused with {flag:14s} -> rc {p.returncode}")
+        print(f"{'ok  ' if good else 'FAIL'} Q4 with {flag:8s} {'refused' if refused else 'runs':8s} -> rc {p.returncode}")
     print("test_q4_loader:", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 

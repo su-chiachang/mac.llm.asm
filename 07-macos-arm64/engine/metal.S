@@ -72,9 +72,12 @@
 #define G_NREG   48
 #define G_BAD    56
 #define G_BUSY   64             // f64: GPU busy seconds since the last _gpu_busy_ms
-#define G_PIPES  72             // 31 x 8
-#define G_REG    320            // MAX_REGIONS x {base, len, MTLBuffer}
+#define G_PIPES  72             // up to 40 x 8 (GP_COUNT)
+#define G_REG    392            // MAX_REGIONS x {base, len, MTLBuffer}
 #define G_SIZE   (G_REG + MAX_REGIONS * 24)
+.if GP_COUNT > 40
+    .error "G_PIPES holds 40 pipelines"
+.endif
 
 .macro MSG id
     ADDR    x1, g_sels
@@ -502,6 +505,18 @@ k_mvqkv:  .asciz "matvec_q8_qkv"
 k_mvglu:  .asciz "matvec_q8_glu"
 k_qkhead: .asciz "qk_head"
 k_argmax: .asciz "argmax_f32"
+k_mv40:     .asciz "matvec_q4_0"
+k_mvadd40:  .asciz "matvec_q4_0_add"
+k_mvqkv40:  .asciz "matvec_q4_0_qkv"
+k_mvglu40:  .asciz "matvec_q4_0_glu"
+k_mm40:     .asciz "matmul_q4_0"
+k_mv4k:     .asciz "matvec_q4k"
+k_mvadd4k:  .asciz "matvec_q4k_add"
+k_mvqkv4k:  .asciz "matvec_q4k_qkv"
+k_mvglu4k:  .asciz "matvec_q4k_glu"
+k_mm4k:     .asciz "matmul_q4k"
+k_embed40:  .asciz "embed_q4_0"
+k_embedb40: .asciz "embed_q4_0_b"
 
     .section __TEXT,__const
 Lmsl:
@@ -517,6 +532,9 @@ Lpipe_names:                            // order = GP_* in engine/gpu.h
     .quad k_smoke, k_matvec, k_embed, k_rms, k_attn, k_add, k_silu, k_amerge
     .quad k_matmul, k_embedb, k_ropeb, k_kvb, k_attnpf, k_attnpf64
     .quad k_mvadd, k_mvqkv, k_mvglu, k_qkhead, k_argmax
+    .quad   k_mv40, k_mvadd40, k_mvqkv40, k_mvglu40, k_mm40
+    .quad   k_mv4k, k_mvadd4k, k_mvqkv4k, k_mvglu4k, k_mm4k
+    .quad   k_embed40, k_embedb40
 
     .zerofill __DATA,__bss,g_sels,(NSEL*8),3
     .zerofill __DATA,__bss,g_gpu,G_SIZE,6

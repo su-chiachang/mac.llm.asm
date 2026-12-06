@@ -698,7 +698,8 @@ Largs_done:
     mov     x10, #PROBS_MAX
     cmp     x9, x10
     b.hi    Lvocab_big
-    // Q4 (.asmbin v4) runs only in the default Q8-activation mode, as x86 FAST_Q8
+    // Q4 (.asmbin v4): CPU in the default Q8-activation mode (as x86 FAST_Q8),
+    // or --gpu (Q4 x FP32 on Metal); no CPU --exact kernel (x86 FAST_Q8=0 neither)
     GM      x9
     ldr     x10, [x9, #M_Q4G]
     ldr     x11, [x9, #M_Q4E]
@@ -706,10 +707,7 @@ Largs_done:
     cbz     x10, 1f
     ADDR    x9, _g_exact
     ldr     w9, [x9]
-    ADDR    x10, _g_use_gpu
-    ldr     x10, [x10]
-    orr     x9, x9, x10
-    cbnz    x9, Lq4_mode
+    cbnz    w9, Lq4_mode
 1:  ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 2f
@@ -883,7 +881,7 @@ f_dump:     .asciz "--dump-logits"
 f_ptoks:    .asciz "--print-tokens"
 f_exact:    .asciz "--exact"
 f_gpu:      .asciz "--gpu"
-s_err_q4mode: .asciz "error: Q4 models (.asmbin v4) run in the default mode only (no --exact, no --gpu yet)\n"
+s_err_q4mode: .asciz "error: Q4 models (.asmbin v4) have no --exact mode (use the default mode or --gpu)\n"
 s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
 f_dumph:    .asciz "--dump-hidden"
 f_dumpl:    .asciz "--dump-layers"
