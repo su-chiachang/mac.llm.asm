@@ -35,7 +35,11 @@
 #define GP_MATMUL_Q4K 28
 #define GP_EMBED_Q40  29
 #define GP_EMBEDB_Q40 30
-#define GP_COUNT    31
+// Qwen3.5 (.asmbin v3, engine/forward35_gpu.S)
+#define GP_QKROT    31 // qk_head_rot (partial RoPE)
+#define GP_SIGMUL   32 // sigmoid_mul (attention output gate)
+#define GP_DN       33 // deltanet_step
+#define GP_COUNT    34
 
 // matvec kernels: MV_R rows per simdgroup (= MV_R in kernels/gpu.metal),
 // GPU_MV_SG simdgroups per threadgroup -> GPU_MV_ROWS rows per threadgroup
@@ -44,5 +48,32 @@
 #define GPU_MV_TG   (GPU_MV_SG * 32)
 #define GPU_MV_ROWS (GPU_MV_SG * GPU_MV_R)
 #define GPU_MV_SH   3    // log2(GPU_MV_ROWS)
+
+// kernel arguments (engine/forward_gpu.S, engine/forward35_gpu.S; x19 = g_m)
+.macro ARGF field, idx                  // buffer at the address in field
+    ldr     x0, [x19, #\field]
+    mov     x1, #\idx
+    bl      _gpu_arg
+.endm
+.macro ARGR reg, idx                    // buffer at the address in reg
+    mov     x0, \reg
+    mov     x1, #\idx
+    bl      _gpu_arg
+.endm
+.macro U32F field, idx                  // 8-byte field, low 32 bits
+    ldr     x0, [x19, #\field]
+    mov     x1, #\idx
+    bl      _gpu_u32
+.endm
+.macro W32F field, idx                  // 4-byte field (f32 bits)
+    ldr     w0, [x19, #\field]
+    mov     x1, #\idx
+    bl      _gpu_u32
+.endm
+.macro U32R reg, idx
+    mov     x0, \reg
+    mov     x1, #\idx
+    bl      _gpu_u32
+.endm
 
 #endif

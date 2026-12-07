@@ -18,7 +18,7 @@ Server level: asm-llm-server --engine llm-asm --engine-arg -m --engine-arg
 MODEL --template qwen3: /v1/chat/completions (plain and SSE) returns the CLI's
 answer with the CLI's prompt token count; a follow-up turn reports cached
 prompt tokens; /v1/models names the model ID.
-Qwen3.5 (.asmbin v3, M6): CPU only, and the recurrent DeltaNet state cannot be
+Qwen3.5 (.asmbin v3, M6; CPU and --gpu): the recurrent DeltaNet state cannot be
 rolled back, so the engine reuses the cache only when a prompt extends every
 id fed so far: the same prompt again after CANCEL reports 0 cached, and an
 HTTP follow-up whose re-rendered history differs from what was fed reports 0.
@@ -217,7 +217,7 @@ def main():
     ap.add_argument("--model", required=True)
     a = ap.parse_args()
     a.v3 = is_v3(a.model)
-    for flags in ([],) if a.v3 else ([], ["--gpu"]):
+    for flags in ([], ["--gpu"]):
         abi_tests(a, flags)
     frame_tests(a)
     server_tests(a)

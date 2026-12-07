@@ -496,6 +496,24 @@ FUNC(model_load_v3)
     ldr     x10, [sp, #FR_SZ]
     add     x9, x0, x10
     str     x9, [x19, #M_DNC]
+    // --gpu (engine/forward35_gpu.S): attention partials of one token
+    // [n_heads][GPU_NP][head_dim + 2], cos/sin rows pos & 1, M_TOKS slots
+    ADDR    x9, _g_use_gpu
+    ldr     x9, [x9]
+    cbz     x9, 7f
+    add     x9, x25, #2
+    ldr     x10, [x19, #M_NH]
+    mul     x9, x9, x10
+    mov     x10, #(GPU_NP * 4)
+    mul     x20, x9, x10
+    ALLOC3  M_APART, x20
+    ldr     x9, [x19, #M_ROT]
+    lsl     x20, x9, #2                 // 2 rows of rot/2 f32
+    ALLOC3  M_BCOS, x20
+    ALLOC3  M_BSIN, x20
+    mov     x20, #16
+    ALLOC3  M_TOKS, x20
+7:
 
     // ---- constants ----
     ucvtf   s0, x25

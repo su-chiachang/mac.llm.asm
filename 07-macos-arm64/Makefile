@@ -13,7 +13,7 @@ PY      := $(if $(wildcard $(REPO)/.venv/bin/python3),$(REPO)/.venv/bin/python3,
 KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o $(BUILD)/deltanet.o
 
 ENGINE  := $(BUILD)/model.o $(BUILD)/model35.o $(BUILD)/gguf.o $(BUILD)/forward.o $(BUILD)/forward35.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
-           $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/serve.o $(BUILD)/main.o
+           $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/forward35_gpu.o $(BUILD)/serve.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
 .PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf verify-engine verify-qwen35 clean
@@ -31,7 +31,7 @@ $(BUILD)/%.o: engine/%.S engine/engine.h kernels/macros.h | $(BUILD)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(BUILD)/metal.o: engine/gpu.h kernels/gpu.metal
-$(BUILD)/forward_gpu.o: engine/gpu.h
+$(BUILD)/forward_gpu.o $(BUILD)/forward35_gpu.o: engine/gpu.h
 
 $(BUILD)/llm-asm: $(ENGINE) $(KERNELS)
 	$(CC) $(ARCH) $^ $(GPULIBS) -o $@

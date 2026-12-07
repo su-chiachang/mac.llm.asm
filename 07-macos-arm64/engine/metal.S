@@ -517,6 +517,9 @@ k_mvglu4k:  .asciz "matvec_q4k_glu"
 k_mm4k:     .asciz "matmul_q4k"
 k_embed40:  .asciz "embed_q4_0"
 k_embedb40: .asciz "embed_q4_0_b"
+k_qkrot:    .asciz "qk_head_rot"
+k_sigmul:   .asciz "sigmoid_mul"
+k_dn:       .asciz "deltanet_step"
 
     .section __TEXT,__const
 Lmsl:
@@ -535,6 +538,7 @@ Lpipe_names:                            // order = GP_* in engine/gpu.h
     .quad   k_mv40, k_mvadd40, k_mvqkv40, k_mvglu40, k_mm40
     .quad   k_mv4k, k_mvadd4k, k_mvqkv4k, k_mvglu4k, k_mm4k
     .quad   k_embed40, k_embedb40
+    .quad   k_qkrot, k_sigmul, k_dn
 
     .zerofill __DATA,__bss,g_sels,(NSEL*8),3
     .zerofill __DATA,__bss,g_gpu,G_SIZE,6

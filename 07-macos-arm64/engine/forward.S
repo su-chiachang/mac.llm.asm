@@ -99,14 +99,14 @@
 .endm
 
 FUNC(transformer_forward)
-    GM      x9
-    ldr     x9, [x9, #M_ARCH35]
-    cbz     x9, 2f
-    b       _fw35                       // .asmbin v3 Qwen3.5 (engine/forward35.S)
-2:  ADDR    x9, _g_use_gpu
+    ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
+    cbz     x9, 2f
+    b       _gpu_forward                // --gpu: Metal path (engine/forward_gpu.S; v3 -> forward35_gpu.S)
+2:  GM      x9
+    ldr     x9, [x9, #M_ARCH35]
     cbz     x9, 1f
-    b       _gpu_forward                // --gpu: Metal path (engine/forward_gpu.S)
+    b       _fw35                       // .asmbin v3 Qwen3.5 (engine/forward35.S)
 1:  stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]

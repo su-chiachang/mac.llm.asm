@@ -53,7 +53,7 @@
 | CPU 批次 prefill | 01 | 完成（M5.4） | M5 |
 | GGUF 直接載入 | 只有 00-engine 的 GPU 引擎 | Q8_0 完成（M5.5）；Q4_K_M（混 Q6_K）未做 | M5（超出上游 CPU 路徑，但是「直接跑」最需要的） |
 | OpenAI 相容 HTTP 服務 | server + 外部 adapter | 完成：server（M4）+ `llm-asm --model` 當引擎（M5.6） | M5 |
-| Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | CPU 完成（M6.1），與 HF golden 一致；Metal 未做 | M6 |
+| Qwen3.5-2B（`.asmbin` v3，DeltaNet 混合） | 02 `os-qwen35`（CPU，`shared/transformer.asm` 的 `QWEN35`） | CPU（M6.1）與 Metal（M6.2）完成，與 HF golden 一致，Metal 與 CPU `--exact` token 相同 | M6 |
 | Qwen3.5 / Qwen4 35B-A3B MoE | 00-engine（SM86 SASS） | 無 | M6 延伸（Q4_K_M 約 20.5 GiB，32 GB 統一記憶體勉強放得下） |
 
 M5 的順序：
@@ -244,7 +244,7 @@ M5 的順序：
 - **M6.1 Qwen3.5-2B（CPU）**（2026-12-07）：`-m` 可以直接吃 `scripts/export_weights.py` 匯出的 `.asmbin` v3（`scripts/ASMBIN_V3.md`：18 層 Gated DeltaNet + 6 層帶輸出 gate、部分 RoPE 的 full attention，248k 詞彙）。v1/v2/v4/GGUF 路徑不動
   - `engine/model35.S`：v3 loader，檢查照 x86 `model_check`（QWEN35）：flags 必須剛好是 tied + QK-norm + fp16、flags2 只認 gate / 已烘焙 1+w、rot_dim、DeltaNet 幾何（Hk == Hv ≤ 32、Dk == Dv == 128、conv 4）、聊天 id 與 argmax 上限在詞彙內、描述表每層 type 與 mask 一致、每個用到的 slot 都在檔內。KV cache 只給 full-attention 層（索引是它們的序號），DeltaNet 每層有 state [16][128][128] 與 conv 歷史 [3][6144]，pos 0 時清零
   - `engine/forward35.S`：逐 token forward，順序同 x86 與 `scripts/qwen35/ref_numpy.py`：full attention 一次 matmul 出 q|k|v|gate、逐 head QK-norm、前 64 維 RoPE（`_init_rope_freqs` 用 rot_dim）、attention 輸出先乘 sigmoid(gate) 再 o_proj；DeltaNet 一次 matmul 出 qkv|z、a/b 用 f32 權重對 f32 輸入做 dot、conv4 + SiLU、16 個 head 分給執行緒（`threads.S` 新的 `JOB_DN`，在 batch 分支之前判斷）：l2norm、softplus / decay / beta 用 f64、遞迴、gated rmsnorm（未烘焙的 w），最後 silu(z)·o 再 out_proj。`kernels/deltanet.S`：`sigmoid_mul`、`scale_f32`、`l2norm`、`conv4_step`、`deltanet_head`（每次 32 欄：kv 累加 8 個暫存器、delta 8 個，不碰 v8..v15）
-  - 共用部分：聊天模板 id、`_tok_encode_special` 的範圍、`--think`（Qwen3.5 加 `<think>\n`）、聊天收尾的 `<|im_end|>\n` 改從 `g_m` 讀（Qwen3 預設、v3 讀 header）；取樣與 argmax 只看前 `M_NPICK` 個 id（v3 是 argmax_limit 248077，其後是垃圾列）。Qwen3.5 的 prefill 一律逐 token（DeltaNet 是遞迴的），`--gpu` 先拒絕
+  - 共用部分：聊天模板 id、`_tok_encode_special` 的範圍、`--think`（Qwen3.5 加 `<think>\n`）、聊天收尾的 `<|im_end|>\n` 改從 `g_m` 讀（Qwen3 預設、v3 讀 header）；取樣與 argmax 只看前 `M_NPICK` 個 id（v3 是 argmax_limit 248077，其後是垃圾列）。Qwen3.5 的 prefill 一律逐 token（DeltaNet 是遞迴的），`--gpu` 先拒絕（M6.2 已支援）
   - 引擎介面（`serve.S`）：DeltaNet 的 state 不能倒退、也不能把同一個 token 餵兩次，所以 v3 只有在新 prompt 完全延伸「已餵過的全部 id」時才重用 cache，否則從 0 重建
   - 驗證 `make verify-qwen35`（`tests/test_qwen35.py`；`tests/ref_qwen35_asmbin.py` 是直接讀 v3 檔的 NumPy 參考，數學同 `ref_numpy.py`，用的是引擎自己的 Q8_0 權重）：
     - 合成 8 層混合模型（`tests/make_synth35.py`，兩層 full attention）：每層每個位置的 x 與參考比，`--exact` 6.9e-6、預設模式 7.7e-3（RMS）；`-t 1/3/全部` logits 逐位元相同；15 種損壞檔各得到預期的錯誤；`--gpu` 被拒
@@ -252,9 +252,21 @@ M5 的順序：
     - `tests/test_engine.py` 用 2B：與 CLI 相同、第二輪重用 81/104 且回答等於新程序、CANCEL 後同 prompt 重用 0、HTTP 一般 / SSE 等於 CLI、第二輪 HTTP cached 0（模板重繪的歷史與已餵的不同）
     - 上游 `scripts/verify_export_qwen35.py` 對匯出檔 PASS；Qwen3 回歸 `test`、`verify`、`verify-q4`、`verify-gguf`、`verify-engine` 全過（`test_q4_loader.py` 的「version 3」改為：被 v3 loader 拒絕；另加 version 5）
   - 速度（M 系列 P-core，預設模式）：decode 約 35 tok/s，prefill 約 45 tok/s（逐 token）
-  - 限制：只有 CPU；prefill 不批次；KV/state 不能部分重用；tokenizer 沒有 pretokenizer（同 x86，程式碼與縮排較可能和 HF 不同）；只測到一兩百個位置
+  - 限制：只有 CPU（M6.2 補上 Metal）；prefill 不批次；KV/state 不能部分重用；tokenizer 沒有 pretokenizer（同 x86，程式碼與縮排較可能和 HF 不同）；只測到一兩百個位置
+- **M6.2 Qwen3.5-2B（Metal）**（2026-12-07）：`--gpu` 可以跑 `.asmbin` v3。數值同 Qwen3 的 Metal 路徑：Q8_0 權重 × FP32 啟動值，對應 CPU `--exact`
+  - `engine/forward35_gpu.S`：逐 token 一個 command buffer，順序同 `forward35.S`。`_gpu_forward` 一進來看到 `M_ARCH35` 就轉過去，所以 `_gpu_forward_async`（流水線 decode）也走這裡；`transformer_forward` 改成先看 `--gpu` 再看 v3。full attention 重用 Qwen3 的 `matvec_q8`、`attn_part` / `attn_merge`（`_gpu_attn`，KV 位移是 full-attention 序號 × 每層大小；hd 256、group 4 第一次用到）、`matvec_q8_add` / `_glu`（gate|up 是同一個矩陣，up 指到第 hid 列）；cos/sin 由 CPU 寫在 `M_BCOS` / `M_BSIN` 的第 pos & 1 列（前一個 command buffer 可能還在讀另一列），pos 0 時 CPU 清 DeltaNet state（此時沒有在跑的 command buffer）
+  - `kernels/gpu.metal` 新增三個 kernel：`qk_head_rot`（QK-norm + 只轉前 rot_dim 維的 RoPE，其餘維只正規化；`qk_head` 改成共用同一個函式，rot = hd 時與原本相同）、`sigmoid_mul`（attention 輸出 gate，公式同 NEON）、`deltanet_step`（一個 threadgroup 一個 head、128 執行緒，執行緒 j 管 q/k/v/z 的第 j 個通道與 S 的第 j 欄，S 的一列 128 個 float 由 128 個執行緒一起讀：a/b dot、conv4 + SiLU 與歷史更新、l2norm、softplus / decay / beta、遞迴、gated rmsnorm、silu(z) 乘上去，一次 dispatch）。Metal 沒有 f64，softplus / decay / beta 用 f32 `precise::`（CPU 用 f64）
+  - `model35.S`：`--gpu` 時另配 attention partials（一個 token）、`M_BCOS` / `M_BSIN` 兩列、`M_TOKS`。流水線 decode 的 argmax 改看 `M_NPICK`（Qwen3 等於 vocab）
+  - `main.S`：v3 不先送出 pos + 1 的推測 command buffer。Qwen3 在 pos 的 argmax 是 EOS 時直接丟掉即可（KV 那列之後會被覆寫），DeltaNet 的 state 卻已經吃進那個 EOS，聊天收尾又會再餵一次 `<|im_end|>`。回答文字幾乎不受影響（delta rule 對同一個 key 再寫一次的變化很小），但下一輪的 logits 差約 1：測試改用 logits 抓（拿掉這個判斷後實測差 0.97，有判斷時 1e-5）
+  - 驗證 `make verify-qwen35`：
+    - 合成模型 `--gpu` 每層每位置與 NumPy f32 參考比 6.3e-6（CPU `--exact` 6.9e-6），原本的「`--gpu` 被拒」拿掉
+    - 2B：golden prompt id 與 `Hello there!` 一致，第一個位置 HF top-5 差 0.064（同 `--exact`）；24 層 × 19 位置與 NumPy 比 9.0e-6；三個 prompt 各生成 60 / 163 / 149 個 token，`--gpu` 與 `--exact` 的 id 全部相同；三輪 `--gpu --chat` 與 `--exact --chat` 逐 byte 相同，最後一輪 prefill logits 差 9.8e-6
+    - `tests/test_engine.py` 對 v3 也跑 `--gpu`：與 CLI 相同、第二輪重用 81/104 且回答等於新程序、CANCEL 後重用 0、錯誤後繼續服務、`-c 24`、取樣可重現
+    - Qwen3 回歸 `test`、`verify`、`verify-q4`、`verify-gguf`、`verify-engine` 全過
+  - 速度（M1 Pro，30 token prompt、生成 156 token）：`--gpu` decode 約 66 tok/s、prefill 約 52 tok/s（逐 token）；同條件 CPU 預設模式 decode 約 42 tok/s、prefill 約 52 tok/s
+  - 限制：prefill 逐 token、每個 token 一個 command buffer 並等它做完；`deltanet_step` 只有 H = 16 個 threadgroup；不做推測 decode
 - **尚未移植**（`shared/` 裡有、arm64 還沒有）：
-  - Qwen3.5 的 Metal 路徑（M6.2）；Qwen3.5 的批次 prefill（投影可以批次，DeltaNet 遞迴仍逐 token）
+  - Qwen3.5 的批次 prefill（CPU 與 Metal；投影可以批次，DeltaNet 遞迴仍逐 token）
   - Q4 的 CPU 批次 prefill（目前 Q4 prefill 逐 token）；Metal Q4 matvec 調校（目前每個 lane 讀 32 byte 只用一半）
   - GGUF 的 Q4_K_M / Q6_K（官方 4B/8B 的 Q4_K_M 混用 Q6_K，而且各層型別不一致）；4B/8B 的官方 Q8_0 GGUF 未實測
   - 效能調校：多行並行、prefetch

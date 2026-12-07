@@ -28,31 +28,6 @@
 
     .text
 
-.macro ARGF field, idx
-    ldr     x0, [x19, #\field]
-    mov     x1, #\idx
-    bl      _gpu_arg
-.endm
-.macro ARGR reg, idx
-    mov     x0, \reg
-    mov     x1, #\idx
-    bl      _gpu_arg
-.endm
-.macro U32F field, idx                  // 8-byte field, low 32 bits
-    ldr     x0, [x19, #\field]
-    mov     x1, #\idx
-    bl      _gpu_u32
-.endm
-.macro W32F field, idx                  // 4-byte field (f32 bits)
-    ldr     w0, [x19, #\field]
-    mov     x1, #\idx
-    bl      _gpu_u32
-.endm
-.macro U32R reg, idx
-    mov     x0, \reg
-    mov     x1, #\idx
-    bl      _gpu_u32
-.endm
 // x10 = weight type of projection group grp: 0 Q8_0, else M_Q4T (1 Q4_0, 2 Q4_K)
 .macro GWT grp
     ldr     x9, [x19, #M_Q4G]
@@ -248,7 +223,11 @@ FUNC(gpu_forward_async)
     mov     x0, #-1
     mov     x2, #2
 FUNC(gpu_forward)
-    stp     x29, x30, [sp, #-96]!
+    GM      x9                          // .asmbin v3 Qwen3.5: engine/forward35_gpu.S
+    ldr     x9, [x9, #M_ARCH35]
+    cbz     x9, 1f
+    b       _gpu_fw35
+1:  stp     x29, x30, [sp, #-96]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
     stp     x21, x22, [sp, #32]
@@ -413,7 +392,7 @@ Lg_final:
     b.ne    2f
     // async: next token = argmax(logits) -> M_TOKS slot (pos + 1) & 3
     ARGF    M_LOGITS, 0
-    U32F    M_VOCAB, 1
+    U32F    M_NPICK, 1                  // (= vocab for Qwen3)
     ldr     x9, [x19, #M_TOKS]
     add     x10, x20, #1
     and     x10, x10, #3
@@ -612,12 +591,14 @@ Lp_final:
     ldp     x29, x30, [sp], #96
     ret
 
+// _gpu_attn = Lg_attn, _gpu_flush = Lg_flush (engine/forward35_gpu.S)
 // Lg_attn(x0 = n_max, x1 = q, x2 = pos0, x3 = tokens,
 //         x4 = q/out token stride in floats, x5 = out)
 // Uses x24 (layer KV offset), x19 (_g_m). Part length plen = A *
 // ceil(n_max / (A * NP)), np = ceil(n_max / plen); one token: A = GPU_AT_DEC,
 // NP = GPU_NP; a batch: A = GPU_AT, NP = GPU_NP_PF. A pure function of
 // (n_max, tokens), so a run is bit-reproducible.
+FUNC(gpu_attn)
 Lg_attn:
     stp     x29, x30, [sp, #-80]!
     mov     x29, sp
@@ -727,6 +708,7 @@ Lg_attn:
     ret
 
 // commit + wait; a GPU error is fatal
+FUNC(gpu_flush)
 Lg_flush:
     stp     x29, x30, [sp, #-16]!
     mov     x29, sp

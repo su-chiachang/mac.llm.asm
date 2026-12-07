@@ -265,7 +265,38 @@ kernel void rmsnorm(device const float *x   [[buffer(0)]],
 // dispatch. Threadgroup h < nh: q head h, normed and rotated in place. h >= nh:
 // kv head h - nh, normed and rotated K and raw V go straight to kc/vc at pos.
 // Same formulas as rmsnorm (strided sum of squares, tg_sum) + rope + kv_store;
-// 128 threads (host), hd <= 256.
+// 128 threads (host), hd <= 256. RoPE on the first rot dims (pairs i, i + rot/2;
+// Qwen3: rot = hd); dims rot..hd-1 are normed only.
+static inline void qk_head_impl(device float *q, device const float *k, device const float *v,
+                                device const float *wq, device const float *wk,
+                                device const float *c, device const float *s,
+                                device float *kc, device float *vc, uint hd, uint ctx, uint pos,
+                                uint nh, float eps, uint rot, uint h, uint t, uint nt, uint sg,
+                                uint lane, threadgroup float *buf, threadgroup float *tmp)
+{
+    bool isq = h < nh;
+    uint kh = h - nh;
+    device const float *xr = isq ? q + (ulong)h * hd : k + (ulong)kh * hd;
+    device const float *w = isq ? wq : wk;
+    float ss = 0.0f;
+    for (uint i = t; i < hd; i += nt) ss += xr[i] * xr[i];
+    ss = tg_sum(ss, buf, sg, lane, (nt + 31) / 32);
+    float inv = 1.0f / precise::sqrt(ss / float(hd) + eps);
+    for (uint i = t; i < hd; i += nt) tmp[i] = xr[i] * inv * w[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong off = ((ulong)kh * ctx + pos) * hd;
+    device float *o = isq ? q + (ulong)h * hd : kc + off;
+    uint half_ = rot / 2;
+    for (uint i = t; i < half_; i += nt) {
+        float x1 = tmp[i], x2 = tmp[i + half_];
+        o[i]         = fma(-x2, s[i], x1 * c[i]);
+        o[i + half_] = fma(x1, s[i], x2 * c[i]);
+    }
+    for (uint i = rot + t; i < hd; i += nt) o[i] = tmp[i];
+    if (!isq)
+        for (uint i = t; i < hd; i += nt) vc[off + i] = v[(ulong)kh * hd + i];
+}
+
 kernel void qk_head(device float       *q   [[buffer(0)]],
                     device const float *k   [[buffer(1)]],
                     device const float *v   [[buffer(2)]],
@@ -288,26 +319,34 @@ kernel void qk_head(device float       *q   [[buffer(0)]],
 {
     threadgroup float buf[32];
     threadgroup float tmp[256];
-    bool isq = h < nh;
-    uint kh = h - nh;
-    device const float *xr = isq ? q + (ulong)h * hd : k + (ulong)kh * hd;
-    device const float *w = isq ? wq : wk;
-    float ss = 0.0f;
-    for (uint i = t; i < hd; i += nt) ss += xr[i] * xr[i];
-    ss = tg_sum(ss, buf, sg, lane, (nt + 31) / 32);
-    float inv = 1.0f / precise::sqrt(ss / float(hd) + eps);
-    for (uint i = t; i < hd; i += nt) tmp[i] = xr[i] * inv * w[i];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    ulong off = ((ulong)kh * ctx + pos) * hd;
-    device float *o = isq ? q + (ulong)h * hd : kc + off;
-    uint half_ = hd / 2;
-    for (uint i = t; i < half_; i += nt) {
-        float x1 = tmp[i], x2 = tmp[i + half_];
-        o[i]         = fma(-x2, s[i], x1 * c[i]);
-        o[i + half_] = fma(x1, s[i], x2 * c[i]);
-    }
-    if (!isq)
-        for (uint i = t; i < hd; i += nt) vc[off + i] = v[(ulong)kh * hd + i];
+    qk_head_impl(q, k, v, wq, wk, c, s, kc, vc, hd, ctx, pos, nh, eps, hd, h, t, nt, sg, lane, buf, tmp);
+}
+
+// qk_head with partial RoPE (Qwen3.5: rot = rot_dim < hd)
+kernel void qk_head_rot(device float       *q   [[buffer(0)]],
+                        device const float *k   [[buffer(1)]],
+                        device const float *v   [[buffer(2)]],
+                        device const float *wq  [[buffer(3)]],
+                        device const float *wk  [[buffer(4)]],
+                        device const float *c   [[buffer(5)]],
+                        device const float *s   [[buffer(6)]],
+                        device float       *kc  [[buffer(7)]],
+                        device float       *vc  [[buffer(8)]],
+                        constant uint      &hd  [[buffer(9)]],
+                        constant uint      &ctx [[buffer(10)]],
+                        constant uint      &pos [[buffer(11)]],
+                        constant uint      &nh  [[buffer(12)]],
+                        constant float     &eps [[buffer(13)]],
+                        constant uint      &rot [[buffer(14)]],
+                        uint h    [[threadgroup_position_in_grid]],
+                        uint t    [[thread_position_in_threadgroup]],
+                        uint nt   [[threads_per_threadgroup]],
+                        uint sg   [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float buf[32];
+    threadgroup float tmp[256];
+    qk_head_impl(q, k, v, wq, wk, c, s, kc, vc, hd, ctx, pos, nh, eps, rot, h, t, nt, sg, lane, buf, tmp);
 }
 
 // GQA attention, split along t (flash-decoding) and batched over tokens.
@@ -827,4 +866,101 @@ kernel void argmax_f32(device const float *x   [[buffer(0)]],
         for (ushort o = 16; o > 0; o /= 2) am_pick(v, idx, simd_shuffle_xor(v, o), simd_shuffle_xor(idx, o));
         if (lane == 0) out[0] = idx;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Qwen3.5 (.asmbin v3, M6.2): same formulas as kernels/deltanet.S and
+// engine/forward35.S (CPU), FP32 throughout (the CPU computes softplus, the
+// decay and beta in f64; Metal has no f64, so here they are f32 precise::).
+// ---------------------------------------------------------------------------
+
+// x *= sigmoid(g): e = exp(-|g|), num = (g < 0) ? e : 1, x * num / (1 + e)
+kernel void sigmoid_mul(device float       *x [[buffer(0)]],
+                        device const float *g [[buffer(1)]],
+                        constant uint      &n [[buffer(2)]],
+                        uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    float gv = g[i], e = precise::exp(-fabs(gv));
+    float num = gv < 0.0f ? e : 1.0f;
+    x[i] = x[i] * num / (1.0f + e);
+}
+
+// One Gated DeltaNet step of every head of a layer: threadgroup h = head, 128
+// threads (Dk = Dv = 128); thread j owns channel j of the head's q, k, v, z and
+// column j of its state S[key][value] (S rows of 128 floats, so the 128
+// threads read one row together).
+//   a = W_a[h] . xb, b = W_b[h] . xb
+//   y = silu(((h0*w0 + h1*w1) + h2*w2) + x*w3) per conv channel, history <- [h1, h2, x]
+//   q = l2norm(q) * qs, k = l2norm(k)          (l2norm: 1 / sqrt(sum + 1e-6))
+//   sp = a + dt_bias, softplus = sp > 20 ? sp : log(1 + exp(sp))
+//   dec = exp(softplus * negExpA), beta = 1 / (1 + exp(-b))
+//   kv = S^T k, delta = (v - dec*kv) * beta, S = dec*S + k (x) delta, o = S^T q
+//   out = silu(z) * (rmsnorm(o) * gnorm_w)
+// p = [q | k | v (convd = 3 * H * 128) | z (H * 128)] projections of this token.
+kernel void deltanet_step(device const float *p    [[buffer(0)]],
+                          device const float *xb   [[buffer(1)]],
+                          device const float *wa   [[buffer(2)]],
+                          device const float *wb   [[buffer(3)]],
+                          device const float *cw   [[buffer(4)]],
+                          device float       *hist [[buffer(5)]],
+                          device const float *nega [[buffer(6)]],
+                          device const float *dtb  [[buffer(7)]],
+                          device const float *gw   [[buffer(8)]],
+                          device float       *S    [[buffer(9)]],
+                          device float       *out  [[buffer(10)]],
+                          constant uint      &dim  [[buffer(11)]],
+                          constant uint      &convd [[buffer(12)]],
+                          constant float     &qs   [[buffer(13)]],
+                          constant float     &eps  [[buffer(14)]],
+                          uint h    [[threadgroup_position_in_grid]],
+                          uint j    [[thread_position_in_threadgroup]],
+                          uint sg   [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    const uint D = 128, NSG = 4;
+    threadgroup float buf[32];
+    threadgroup float qv[D], kv[D];
+    uint vald = convd / 3;
+    float da = 0.0f, db = 0.0f;
+    device const float *ra = wa + (ulong)h * dim, *rb = wb + (ulong)h * dim;
+    for (uint i = j; i < dim; i += D) {
+        float x = xb[i];
+        da += ra[i] * x;
+        db += rb[i] * x;
+    }
+    float a = tg_sum(da, buf, sg, lane, NSG);
+    float b = tg_sum(db, buf, sg, lane, NSG);
+    float y[3];
+    for (uint r = 0; r < 3; r++) {
+        uint ch = r * vald + h * D + j;
+        float h0 = hist[ch], h1 = hist[convd + ch], h2 = hist[2 * convd + ch], x = p[ch];
+        float acc = ((h0 * cw[ch] + h1 * cw[convd + ch]) + h2 * cw[2 * convd + ch]) + x * cw[3 * convd + ch];
+        hist[ch] = h1;
+        hist[convd + ch] = h2;
+        hist[2 * convd + ch] = x;
+        y[r] = silu_mul_f(acc, 1.0f);
+    }
+    float sq = tg_sum(y[0] * y[0], buf, sg, lane, NSG);
+    float sk = tg_sum(y[1] * y[1], buf, sg, lane, NSG);
+    qv[j] = (y[0] * (1.0f / precise::sqrt(sq + 1e-6f))) * qs;
+    kv[j] = y[1] * (1.0f / precise::sqrt(sk + 1e-6f));
+    float sp = a + dtb[h];
+    float soft = sp > 20.0f ? sp : precise::log(1.0f + precise::exp(sp));
+    float dec = precise::exp(soft * nega[h]);
+    float beta = 1.0f / (1.0f + precise::exp(-b));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *Sc = S + (ulong)h * D * D + j;
+    float kvs = 0.0f;
+    for (uint i = 0; i < D; i++) kvs += Sc[i * D] * kv[i];
+    float delta = (y[2] - dec * kvs) * beta;
+    float o = 0.0f;
+    for (uint i = 0; i < D; i++) {
+        float sv = dec * Sc[i * D] + kv[i] * delta;
+        Sc[i * D] = sv;
+        o += sv * qv[i];
+    }
+    float so = tg_sum(o * o, buf, sg, lane, NSG);
+    float on = o * (1.0f / precise::sqrt(so / float(D) + eps)) * gw[j];
+    out[h * D + j] = silu_mul_f(p[convd + h * D + j], on);
 }

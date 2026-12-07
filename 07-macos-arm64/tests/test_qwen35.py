@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 """Qwen3.5 (.asmbin v3, M6; engine/model35.S, engine/forward35.S,
-kernels/deltanet.S) against tests/ref_qwen35_asmbin.py and the HF golden.
+kernels/deltanet.S; --gpu: engine/forward35_gpu.S, kernels/gpu.metal) against
+tests/ref_qwen35_asmbin.py and the HF golden.
 
   --synth Q3.asmbin   fabricated 8-layer hybrid (tests/make_synth35.py, two
                       full-attention layers) built from a Qwen3 tokenizer:
       1. x after every layer at every prompt position == the NumPy reference
          on the same Q8_0 weights: --exact (f32 activations) to 1e-4 relative,
          the default Q8 mode (activations rounded to Q8_0 in the reference too)
-         to 2e-2 RMS relative; logits, argmax;
+         to 2e-2 RMS relative, --gpu (f32 activations) to 1e-4 relative;
+         logits, argmax;
       2. logits identical for -t 1 / 3 / default;
-      3. damaged copies -> the expected error line (exit 2); --gpu -> refused.
+      3. damaged copies -> the expected error line (exit 2).
   --model 2B.asmbin   the exported Qwen3.5-2B (scripts/export_weights.py):
       4. the golden prompt (scripts/qwen35/golden_2b.json): PROMPT_TOKENS ==
          the HF prompt ids; greedy GEN_TOKENS == the HF ids up to EOS
-         ("Hello there!"), default and --exact; first-position top-5 logits
-         vs HF float32;
+         ("Hello there!"), default, --exact and --gpu; first-position top-5
+         logits vs HF float32;
       5. the same prompt layer by layer vs the NumPy reference: --exact to
          1e-4 element-wise; the default mode to 0.1 RMS relative (int8 rounding
          flips between engine and emulation grow over 24 layers to the size
          of the W8A8 error itself, 3-6% RMS: a bound, not an exact check);
-      6. --think appends <think>\\n (Qwen3.5 template); a two-turn --chat.
+         --gpu to 1e-4 element-wise;
+      6. --gpu greedy ids == CPU --exact ids (256 new tokens, 3 prompts; no
+         --dump-layers, so --gpu runs its pipelined decode; the golden too);
+      7. --think appends <think>\\n (Qwen3.5 template); a three-turn --chat
+         recalls the first turn; --gpu --chat is byte-identical to --exact
+         --chat and its last-turn logits within 1e-3 (the GPU starts no
+         speculative token past EOS, which would advance the DeltaNet state).
 
 usage: test_qwen35.py BIN [--synth Q3.asmbin] [--model 2B.asmbin] [--golden G.json]
 """
@@ -57,9 +65,16 @@ def run(bin_, model, prompt, flags=(), n=1, td=None):
                 layers=np.fromfile(lay, np.float32), logits=np.fromfile(lg, np.float32))
 
 
-def layer_check(bin_, model, prompt, td, tol_exact, tol_q8, tag):
+def gen_ids(bin_, model, prompt, flags, n):
+    """greedy ids without --dump-layers: --gpu then takes the pipelined decode
+    (_gpu_forward_async, embedding from M_TOKS, GPU argmax over M_NPICK)"""
+    p = subprocess.run([bin_, "-m", model, "-p", prompt, "-n", str(n), "--print-tokens", *flags], capture_output=True)
+    return [int(i) for i in re.search(r"GEN_TOKENS:([\d,]*)", p.stderr.decode())[1].split(",") if i]
+
+
+def layer_check(bin_, model, prompt, td, tol_exact, tol_q8, tol_gpu, tag):
     m = R.V3(model)
-    for flags, act, tol in ((("--exact",), "f32", tol_exact), ((), "q8", tol_q8)):
+    for flags, act, tol in ((("--exact",), "f32", tol_exact), ((), "q8", tol_q8), (("--gpu",), "f32", tol_gpu)):
         r = run(bin_, model, prompt, flags, 1, td)
         T = len(r["prompt"])
         got = r["layers"].reshape(-1, m.nl, m.dim)[:T]
@@ -74,7 +89,7 @@ def layer_check(bin_, model, prompt, td, tol_exact, tol_q8, tag):
         dl = float(np.abs(r["logits"] - lg).max())
         same = r["logits"][:m.npick].argmax() == lg[:m.npick].argmax()
         check(r["rc"] == 0 and max(err) < tol and same,
-              f"[{tag} {act:3s}] {T} positions x {m.nl} layers vs NumPy: {'max' if act == 'f32' else 'rms'} rel err "
+              f"[{tag} {' '.join(flags) or 'default'}] {T} positions x {m.nl} layers vs NumPy: {'max' if act == 'f32' else 'rms'} rel err "
               f"{max(err):.1e} "
               f"(layer {worst}, type {m.types[worst]}), logits max |diff| {dl:.2e}, argmax {'==' if same else '!='}")
 
@@ -83,12 +98,10 @@ def synth_tests(a, td):
     model = os.path.join(td, "s35.asmbin")
     subprocess.run([sys.executable, os.path.join(HERE, "make_synth35.py"), a.synth, model, "--layers", "8",
                     "--seed", "3"], check=True, capture_output=True)
-    layer_check(a.bin, model, "Hi there, 世界 — ok?\n\tx", td, 1e-4, 2e-2, "synth")
+    layer_check(a.bin, model, "Hi there, 世界 — ok?\n\tx", td, 1e-4, 2e-2, 1e-4, "synth")
     outs = [run(a.bin, model, "Hello world, how are you", ("-t", t), 8, td)["logits"].tobytes()
             for t in ("1", "3", "0")]
     check(outs[0] == outs[1] == outs[2], "logits identical for -t 1 / 3 / all performance cores")
-    p = subprocess.run([a.bin, "-m", model, "-p", "hi", "-n", "1", "--gpu"], capture_output=True)
-    check(p.returncode != 0 and b"--gpu does not run Qwen3.5" in p.stderr, "--gpu with a v3 model is refused")
     # damaged copies
     raw = open(model, "rb").read()
     size, nl = len(raw), 8
@@ -124,7 +137,7 @@ def real_tests(a, td):
     g = json.load(open(a.golden))
     prompt = re.search(r"<\|im_start\|>user\n(.*?)<\|im_end\|>", g["prompt_text"], re.S)[1]
     want = g["generated_token_ids"][:g["first_eos_index_in_generated"]]
-    for flags in ((), ("--exact",)):
+    for flags in ((), ("--exact",), ("--gpu",)):
         r = run(a.bin, a.model, prompt, flags, 16, td)
         tag = " ".join(flags) or "default"
         check(r["prompt"] == g["prompt_token_ids"], f"[{tag}] prompt ids == HF ({len(r['prompt'])})")
@@ -134,14 +147,39 @@ def real_tests(a, td):
         d = max(abs(float(r["logits"][i]) - v) for i, v in top)
         check(got[0][0] == top[0][0] and d < 0.5,
               f"[{tag}] first position: top-1 {got[0][0]}, HF top-5 logits within {d:.3f}; top-5 {got}")
-    layer_check(a.bin, a.model, prompt, td, 1e-4, 0.1, "2B")
+    gp = gen_ids(a.bin, a.model, prompt, ("--gpu",), 16)
+    check(gp == want, f"[--gpu, pipelined decode] greedy {gp} == HF {want}")
+    layer_check(a.bin, a.model, prompt, td, 1e-4, 0.1, 1e-4, "2B")
+    for q in ("Explain why the sky is blue in two sentences.", "Write a Python function that reverses a string.",
+              "Count from 1 to 40, separated by commas."):
+        ids = [gen_ids(a.bin, a.model, q, f, 256) for f in (("--exact",), ("--gpu",))]
+        k = next((i for i in range(min(map(len, ids))) if ids[0][i] != ids[1][i]), None)
+        check(ids[0] == ids[1], f"--gpu ids == --exact ids ({len(ids[0])} / {len(ids[1])} tokens, "
+              f"first difference {k}): {q[:32]!r}")
     p = subprocess.run([a.bin, "-m", a.model, "-p", "Hi", "-n", "1", "--think", "--print-tokens"], capture_output=True)
     ids = re.search(r"PROMPT_TOKENS:([\d,]*)", p.stderr.decode())[1].split(",")
     check([int(i) for i in ids[-2:]] == [248068, 198], f"--think ends the prompt with <think>\\n: {ids[-3:]}")
-    p = subprocess.run([a.bin, "-m", a.model, "--chat", "-n", "48"], input=b"My name is Ada. Reply OK.\n"
-                       b"What is my name? Answer with one word.\n", capture_output=True, timeout=600)
-    check(p.returncode == 0 and b"Ada" in p.stdout.split(b"\n", 1)[-1],
-          f"--chat two turns, the second recalls the first: {p.stdout.decode()[-80:]!r}")
+    chat = b"My name is Ada. Reply OK.\nWhat is my name? Answer with one word.\nAnd what did I ask you to reply first?\n"
+    outs, lg = {}, {}
+    for f in ((), ("--exact",), ("--gpu",)):
+        dump = os.path.join(td, "chat_logits.bin")
+        p = subprocess.run([a.bin, "-m", a.model, "--chat", "-n", "64", "--dump-logits", dump, *f], input=chat,
+                           capture_output=True, timeout=600)
+        outs[f] = p.stdout if p.returncode == 0 else None
+        if p.returncode or not os.path.exists(dump):
+            check(False, f"--chat {' '.join(f) or 'default'}: rc {p.returncode}, logits dump "
+                  f"{'present' if os.path.exists(dump) else 'missing'}: {p.stderr.decode()[-300:]!r}")
+        lg[f] = np.fromfile(dump, np.float32) if os.path.exists(dump) else np.full(1, np.inf, np.float32)
+        if os.path.exists(dump):
+            os.unlink(dump)
+    check(outs[()] is not None and b"Ada" in outs[()].split(b"\n", 1)[-1],
+          f"--chat three turns, the second recalls the first: {(outs[()] or b'').decode()[-80:]!r}")
+    check(outs[("--gpu",)] is not None and outs[("--gpu",)] == outs[("--exact",)],
+          f"--gpu --chat == --exact --chat byte for byte: {(outs[('--gpu',)] or b'').decode()!r}")
+    # the text barely depends on it, the logits do: a state that absorbed a
+    # speculative EOS (im_end, fed again to close the turn) differs by ~1
+    d = float(np.abs(lg[("--gpu",)] - lg[("--exact",)]).max())
+    check(d < 1e-3, f"--chat last-turn prefill logits, --gpu vs --exact: max |diff| {d:.1e}")
 
 
 def main():

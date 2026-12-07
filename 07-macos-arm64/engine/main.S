@@ -363,8 +363,12 @@ Lrun_turn:
     ADDR    x9, g_inflight
     str     x0, [x9]
 51: // start pos + 1 now if its token (the argmax of pos) will be fed:
-    // generated + 1 < max_new and pos + 1 < ctx (same rule as the loop below)
+    // generated + 1 < max_new and pos + 1 < ctx (same rule as the loop below).
+    // Not for Qwen3.5: if pos's argmax is EOS, the speculative pos + 1 would
+    // already have advanced the recurrent DeltaNet state (no rollback).
     mov     x0, #0
+    ldr     x9, [x27, #M_ARCH35]
+    cbnz    x9, 52f
     add     x9, x26, #1
     cmp     x9, x22
     b.hs    52f
@@ -764,14 +768,7 @@ Largs_done:
 1:  ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 2f
-    GM      x10                         // Qwen3.5 (v3): CPU only for now
-    ldr     x10, [x10, #M_ARCH35]
-    cbz     x10, 3f
-    mov     x0, #2
-    ADDR    x1, s_err_gpu35
-    bl      _put_str
-    b       Lgpu_fail
-3:  bl      _gpu_check
+    bl      _gpu_check
     cbz     x0, 2f
     mov     x0, #2
     ADDR    x1, s_err_gpushape
@@ -984,7 +981,6 @@ f_ptoks:    .asciz "--print-tokens"
 f_exact:    .asciz "--exact"
 f_gpu:      .asciz "--gpu"
 s_err_q4mode: .asciz "error: Q4 models (.asmbin v4) have no --exact mode (use the default mode or --gpu)\n"
-s_err_gpu35: .asciz "error: --gpu does not run Qwen3.5 (.asmbin v3) models yet\n"
 s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
 f_dumph:    .asciz "--dump-hidden"
 f_dumpl:    .asciz "--dump-layers"
