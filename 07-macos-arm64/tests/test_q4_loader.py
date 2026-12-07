@@ -36,7 +36,9 @@ def main():
         ("Q4_K without Q4 layers", a.q4emb, {60: ("I", TIED | QKN | FP16 | Q4E | Q4K)}, UNSUP),
         ("Q4 embedding, untied head", a.q4emb, {60: ("I", QKN | FP16 | Q4L | Q4E), 112: ("Q", 4096)}, UNSUP),
         ("Q4 flag on a v2 file", a.q8, {60: ("I", TIED | QKN | FP16 | Q4L)}, UNSUP),
-        ("version 3 (Qwen3.5)", a.q4, {4: ("I", 3)}, BADVER),
+        # v3 is Qwen3.5 (model35.S): a Qwen3 v4 header relabelled 3 fails its checks
+        ("Q4 file relabelled version 3", a.q4, {4: ("I", 3)}, UNSUP),
+        ("version 5", a.q4, {4: ("I", 5)}, BADVER),
         ("unknown flag bit 64", a.q4, {60: ("I", TIED | QKN | FP16 | Q4L | 64)}, UNSUP),
     ]
     ok = True

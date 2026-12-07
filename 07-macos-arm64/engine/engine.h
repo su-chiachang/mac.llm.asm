@@ -120,7 +120,35 @@
 #define M_Q4G       576   // Q4 projection groups: Q4G_QKV | Q4G_O | Q4G_GU | Q4G_DOWN (0 = all Q8_0)
 #define M_Q4T       584   // weight type of the Q4 projections: 1 = Q4_0, 2 = Q4_K
 #define M_Q4E       592   // 1 = embedding / tied LM head is Q4_0
-#define M_SIZEOF    640
+// chat-template / special token ids (Qwen3 defaults; .asmbin v3 header)
+#define M_T_EOT     600   // <|endoftext|>: first special id (tok_encode_special range start)
+#define M_T_IMS     608   // <|im_start|>
+#define M_T_IME     616   // <|im_end|>
+#define M_T_USER    624
+#define M_T_ASST    632
+#define M_T_NL      640   // "\n"
+#define M_T_NLNL    648   // "\n\n"
+#define M_T_THINK   656   // <think>
+#define M_T_THINKE  664   // </think>
+#define M_NPICK     672   // sampleable ids: argmax / top-p over logits[0..npick) (v3: argmax_limit)
+#define M_SPEC_END  680   // tok_encode_special: control spellings are ids [M_T_EOT, M_SPEC_END)
+// Qwen3.5 (.asmbin v3: hybrid Gated DeltaNet + gated full attention; forward35.S)
+#define M_ARCH35    688   // 1 = v3 Qwen3.5 file
+#define M_LTAB      696   // ptr: layer descriptor table (136 B entries)
+#define M_ROT       704   // rotary dims per head (64)
+#define M_GATE      712   // output-gate rows of a full-attn W_proj (q_dim, or 0)
+#define M_LINH      720   // DeltaNet heads (16; Hk == Hv)
+#define M_LIND      728   // DeltaNet head dim (128; Dk == Dv)
+#define M_CONVD     736   // conv channels = q|k|v = 3 * LINH * LIND (6144)
+#define M_VALD      744   // value dim = LINH * LIND (2048)
+#define M_DNS       752   // DeltaNet state [lin layer][head][LIND][LIND] f32
+#define M_DNC       760   // conv history [lin layer][3][CONVD] f32
+#define M_DNZ       768   // bytes of M_DNS + M_DNC (zeroed at pos 0)
+#define M_P         776   // projection output: [q|k|v|gate], [qkv|z] or [gate|up] f32
+#define M_AB        784   // a[LINH] | b[LINH] f32 (+ 1/sqrt(LIND) at +256)
+#define M_ONES      792   // CONVD x 1.0f (SiLU through _silu_mul)
+#define M_DNQS      800   // f32 q scale 1/sqrt(LIND)
+#define M_SIZEOF    832
 #define Q4G_QKV     1
 #define Q4G_O       2
 #define Q4G_GU      4

@@ -18,6 +18,9 @@
 // (_tok_encode_special). Prefix KV reuse: the ids already in the KV cache
 // (prompt + fed tokens of the previous request) that match the new prompt
 // are kept; at least the last prompt token is prefilled, for its logits.
+// Qwen3.5 (v3): its recurrent DeltaNet state only moves forward, so the cache
+// is kept only if the new prompt extends every id fed so far; otherwise it is
+// rebuilt from position 0 (which zeroes the state).
 // NEXT feeds the previous token (lazily, so a TOKEN goes out as soon as it is
 // chosen), then samples at the request's temperature (0 = greedy; top-p and
 // the PRNG as in the CLI: --topp, --seed). max_tokens and stop sequences are
@@ -198,10 +201,18 @@ Lbegin:
     b.ne    2f
     add     x26, x26, #1
     b       1b
-2:  sub     x9, x25, #1
+2:  ldr     x9, [x27, #M_ARCH35]
+    cbz     x9, 5f
+    // Qwen3.5: the DeltaNet state cannot be rolled back (nor fed a token
+    // twice): reuse only when the prompt strictly extends every fed id
+    cmp     x26, x19
+    ccmp    x26, x25, #2, eq            // L == hist_n and L < n (else C=1: not lo)
+    csel    x26, x26, xzr, lo
+    b       6f
+5:  sub     x9, x25, #1
     cmp     x26, x9
     csel    x26, x9, x26, hi            // prefill at least the last prompt token
-    mov     x9, x26
+6:  mov     x9, x26
 3:  cmp     x9, x25
     b.hs    4f
     ldr     w10, [x23, x9, lsl #2]
@@ -235,7 +246,7 @@ Lnext:
     add     x19, x19, #1
     mov     x20, #-1
 1:  ldr     x0, [x27, #M_LOGITS]
-    ldr     x1, [x27, #M_VOCAB]
+    ldr     x1, [x27, #M_NPICK]
     ADDR    x9, Ltemp
     ldr     s0, [x9]
     bl      _pick_temp

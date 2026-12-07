@@ -10,13 +10,13 @@ BUILD   := build
 REPO    := ..
 PY      := $(if $(wildcard $(REPO)/.venv/bin/python3),$(REPO)/.venv/bin/python3,python3)
 
-KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o
+KERNELS := $(BUILD)/math.o $(BUILD)/matmul.o $(BUILD)/matmul_q4.o $(BUILD)/deltanet.o
 
-ENGINE  := $(BUILD)/model.o $(BUILD)/gguf.o $(BUILD)/forward.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
+ENGINE  := $(BUILD)/model.o $(BUILD)/model35.o $(BUILD)/gguf.o $(BUILD)/forward.o $(BUILD)/forward35.o $(BUILD)/tokenizer.o $(BUILD)/io.o \
            $(BUILD)/threads.o $(BUILD)/metal.o $(BUILD)/forward_gpu.o $(BUILD)/serve.o $(BUILD)/main.o
 GPULIBS := -framework Metal -framework Foundation -lobjc
 
-.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf verify-engine clean
+.PHONY: all test test-math test-q4 test-q8 test-ops test-gpu test-scheduler test-http test-train test-sample train verify verify-synth verify-q4 verify-gguf verify-engine verify-qwen35 clean
 all: $(BUILD)/llm-asm $(BUILD)/test_math $(BUILD)/test_q4 $(BUILD)/test_ops $(BUILD)/test_gpu \
      $(BUILD)/libscheduler.dylib $(BUILD)/test_scheduler $(BUILD)/asm-llm-server $(BUILD)/asm-gpt-train \
      $(BUILD)/test_sample
@@ -161,6 +161,17 @@ verify-gguf: $(BUILD)/llm-asm $(GGUFREF) $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmb
 ENGINE_MODEL ?= $(GGUF)
 verify-engine: $(BUILD)/llm-asm $(BUILD)/asm-llm-server
 	$(PY) tests/test_engine.py $(BUILD)/llm-asm $(BUILD)/asm-llm-server --model $(ENGINE_MODEL)
+
+# M6 Qwen3.5 (.asmbin v3, CPU): a fabricated 8-layer hybrid vs the NumPy
+# reference on its own Q8_0 weights (layer by layer, --exact and default),
+# thread-count independence, damaged files; with the exported 2B
+# (scripts/export_weights.py --model-dir models/qwen3.5-2b-bf16): the HF golden
+# (prompt ids, "Hello there!"), layers vs NumPy, --think, --chat, and the engine
+# adapter (tests/test_engine.py; the cache is reused only by a strict extension).
+QWEN35 ?= $(REPO)/models/qwen35-2b-q8_0-v3.asmbin
+verify-qwen35: $(BUILD)/llm-asm $(BUILD)/asm-llm-server
+	$(PY) tests/test_qwen35.py $(BUILD)/llm-asm --synth $(MODEL) $(if $(wildcard $(QWEN35)),--model $(QWEN35))
+	$(if $(wildcard $(QWEN35)),$(PY) tests/test_engine.py $(BUILD)/llm-asm $(BUILD)/asm-llm-server --model $(QWEN35))
 
 verify-synth: $(BUILD)/llm-asm $(SYNTH)/u256.asmbin $(SYNTH)/q4x2.asmbin
 	printf '#!/bin/sh\nexec "%s" --exact "$$@"\n' "$(abspath $(BUILD)/llm-asm)" > $(BUILD)/llm-asm-exact

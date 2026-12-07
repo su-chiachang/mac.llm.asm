@@ -18,6 +18,10 @@ Server level: asm-llm-server --engine llm-asm --engine-arg -m --engine-arg
 MODEL --template qwen3: /v1/chat/completions (plain and SSE) returns the CLI's
 answer with the CLI's prompt token count; a follow-up turn reports cached
 prompt tokens; /v1/models names the model ID.
+Qwen3.5 (.asmbin v3, M6): CPU only, and the recurrent DeltaNet state cannot be
+rolled back, so the engine reuses the cache only when a prompt extends every
+id fed so far: the same prompt again after CANCEL reports 0 cached, and an
+HTTP follow-up whose re-rendered history differs from what was fed reports 0.
 
 usage: test_engine.py BIN SERVER --model M.(gguf|asmbin)
 """
@@ -86,6 +90,12 @@ def cli(bin_, model, prompt, flags, n=64):
     return p.stdout[:-1], len(ptoks)  # CLI ends the answer with "\n"
 
 
+def is_v3(path):
+    with open(path, "rb") as f:
+        h = f.read(8)
+    return h[:4] == b"ASML" and struct.unpack_from("<I", h, 4)[0] == 3
+
+
 def abi_tests(a, flags):
     tag = " ".join(flags) or "cpu"
     e = Engine(a.bin, a.model, *flags)
@@ -93,7 +103,8 @@ def abi_tests(a, flags):
         want, n = cli(a.bin, a.model, pr, flags)
         k, ready = e.begin(TMPL.format(pr))
         got, end = e.gen()
-        check(k == READY and ready == (n, ready[1]) and got == want and end == END,
+        # END, or the 64-token cap (the CLI's -n 64 stops at the same place)
+        check(k == READY and ready == (n, ready[1]) and got == want and end in (END, TOKEN),
               f"[{tag}] single turn {pr[:24]!r}: READY {ready} (CLI {n} tokens), "
               f"{'same answer as the CLI' if got == want else f'{got!r} vs CLI {want!r}'}")
     # multi-turn prefix reuse vs a fresh engine
@@ -106,7 +117,7 @@ def abi_tests(a, flags):
     f = Engine(a.bin, a.model, *flags)
     k2, ready2 = f.begin(t2)
     b2, _ = f.gen()
-    check(ready[1] > 0 and ready[0] == ready2[0] and ready2[1] == 0 and a2 == b2,
+    check((ready[1] > 0 or a.v3) and ready[0] == ready2[0] and ready2[1] == 0 and a2 == b2,
           f"[{tag}] turn 2 reuses {ready[1]}/{ready[0]} KV tokens, answer == fresh engine: {a2[:50]!r}")
     # CANCEL mid-answer, then the same prompt again
     e.begin(t2)
@@ -114,7 +125,8 @@ def abi_tests(a, flags):
     k, d = e.cmd(CANCEL)
     k3, ready3 = e.begin(t2)
     a3, _ = e.gen()
-    check(k == ACK and len(part) > 0 and a3 == b2 and ready3[1] == ready3[0] - 1,
+    want3 = 0 if a.v3 else ready3[0] - 1  # v3: the state already holds the prompt
+    check(k == ACK and len(part) > 0 and a3 == b2 and ready3[1] == want3,
           f"[{tag}] CANCEL -> ACK, same prompt again: cached {ready3[1]}/{ready3[0]}, same answer")
     # errors, then still serving
     k, _ = e.begin("")
@@ -190,7 +202,7 @@ def server_tests(a):
         msgs2 = msgs + [{"role": "assistant", "content": content}, {"role": "user", "content": "And of Japan?"}]
         r2 = json.loads(http(port, "/v1/chat/completions", {"messages": msgs2, "temperature": 0, "max_tokens": 64}))
         cached = r2["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
-        check(cached > 0 and "Tokyo" in r2["choices"][0]["message"]["content"],
+        check((cached > 0 or a.v3) and "Tokyo" in r2["choices"][0]["message"]["content"],
               f"turn 2: cached {cached}/{r2['usage']['prompt_tokens']}: {r2['choices'][0]['message']['content']!r}")
     finally:
         proc.send_signal(signal.SIGTERM)
@@ -204,7 +216,8 @@ def main():
     ap.add_argument("server")
     ap.add_argument("--model", required=True)
     a = ap.parse_args()
-    for flags in ([], ["--gpu"]):
+    a.v3 = is_v3(a.model)
+    for flags in ([],) if a.v3 else ([], ["--gpu"]):
         abi_tests(a, flags)
     frame_tests(a)
     server_tests(a)

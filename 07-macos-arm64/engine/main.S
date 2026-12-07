@@ -147,7 +147,8 @@ Lpick:
 
 // _prefill_ids(ids x0, n x1, pos x2): KV cache for ids[0..n) at positions
 // pos.., logits of the last one. --gpu batched; CPU batches of CPU_PB in the
-// default Q8 mode; per token otherwise (--exact, --dump-layers, --no-batch, Q4).
+// default Q8 mode; per token otherwise (--exact, --dump-layers, --no-batch, Q4,
+// Qwen3.5: its DeltaNet layers are recurrent).
 FUNC(prefill_ids)
     stp     x29, x30, [sp, #-64]!
     mov     x29, sp
@@ -158,6 +159,9 @@ FUNC(prefill_ids)
     mov     x25, x1
     mov     x19, x2
     ADDR    x28, g_opt
+    GM      x9
+    ldr     x9, [x9, #M_ARCH35]
+    cbnz    x9, 33f
     // --gpu: batched prefill (not with --dump-layers, which needs per-token x)
     cmp     x25, #1
     b.ls    31f
@@ -307,7 +311,7 @@ Lrun_turn:
     bl      _close
 41: // ---- decode (greedy or sampled) ----
     ldr     x0, [x27, #M_LOGITS]
-    ldr     x1, [x27, #M_VOCAB]
+    ldr     x1, [x27, #M_NPICK]
     bl      Lpick
     mov     x23, x0                     // next token
     ADDR    x24, g_gen
@@ -413,7 +417,7 @@ Lrun_turn:
     add     x19, x19, #1
     mov     x21, #0
     ldr     x0, [x27, #M_LOGITS]
-    ldr     x1, [x27, #M_VOCAB]
+    ldr     x1, [x27, #M_NPICK]
     bl      Lpick
     mov     x23, x0
     b       5b
@@ -436,11 +440,11 @@ Lrun_turn:
     add     x9, x19, #2
     cmp     x9, x20
     b.hs    81f
-    mov     x9, #(TOK_IM_END & 0xFFFF)
-    movk    x9, #(TOK_IM_END >> 16), lsl #16
+    ldr     x9, [x27, #M_T_IME]
     FWD     x9, x19, 0
     add     x19, x19, #1
-    FWD     #TOK_NL, x19, 0
+    ldr     x9, [x27, #M_T_NL]
+    FWD     x9, x19, 0
     add     x19, x19, #1
 81: str     x19, [x28, #O_POS]
 9:  // ---- stats ----
@@ -760,7 +764,14 @@ Largs_done:
 1:  ADDR    x9, _g_use_gpu
     ldr     x9, [x9]
     cbz     x9, 2f
-    bl      _gpu_check
+    GM      x10                         // Qwen3.5 (v3): CPU only for now
+    ldr     x10, [x10, #M_ARCH35]
+    cbz     x10, 3f
+    mov     x0, #2
+    ADDR    x1, s_err_gpu35
+    bl      _put_str
+    b       Lgpu_fail
+3:  bl      _gpu_check
     cbz     x0, 2f
     mov     x0, #2
     ADDR    x1, s_err_gpushape
@@ -973,6 +984,7 @@ f_ptoks:    .asciz "--print-tokens"
 f_exact:    .asciz "--exact"
 f_gpu:      .asciz "--gpu"
 s_err_q4mode: .asciz "error: Q4 models (.asmbin v4) have no --exact mode (use the default mode or --gpu)\n"
+s_err_gpu35: .asciz "error: --gpu does not run Qwen3.5 (.asmbin v3) models yet\n"
 s_err_gpushape: .asciz "error: --gpu needs fp16 Q8_0 scales (.asmbin v2), head_dim | 256, dims % 64 == 0\n"
 f_dumph:    .asciz "--dump-hidden"
 f_dumpl:    .asciz "--dump-layers"
@@ -1016,10 +1028,10 @@ s_think_on: .asciz "[mode] think=1\n"
 s_think_off: .asciz "[mode] think=0\n"
 s_e1:       .asciz "error: cannot open the model file\n"
 s_e2:       .asciz "error: model file is shorter than its header says (truncated?)\n"
-s_e3:       .asciz "error: not an .asmbin v1/v2/v4 or GGUF v2/v3 model (bad magic or version)\n"
+s_e3:       .asciz "error: not an .asmbin v1..v4 or GGUF v2/v3 model (bad magic or version)\n"
 s_e4:       .asciz "error: model header has invalid dimensions\n"
 s_e5:       .asciz "error: out of memory (mmap)\n"
-s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 or Q4_0 / Q4_K (v4) weights, 2^19 merges\n"
+s_e6:       .asciz "error: unsupported model: needs Qwen3 with QK-norm, Q8_0 or Q4_0 / Q4_K (v4) weights, 2^19 merges (v3: Qwen3.5 as scripts/ASMBIN_V3.md)\n"
 s_e7:       .asciz "error: a tensor or tokenizer table in the model header lies outside the file\n"
 s_e8:       .asciz "error: unsupported GGUF: needs qwen3, Q8_0 weights, F32 norms and a byte-level BPE (gpt2) tokenizer\n"
 s_err_empty: .asciz "error: empty prompt\n"

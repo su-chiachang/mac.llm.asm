@@ -85,59 +85,56 @@ FUNC(tok_encode)
     ret
 
 // <|im_start|>user\n + BPE(s) + <|im_end|>\n<|im_start|>assistant\n
-// [+ <think>\n\n</think>\n\n unless think]
+// [+ <think>\n\n</think>\n\n unless think; Qwen3.5 with think: + <think>\n]
+// Ids from g_m (model.S: Qwen3; v3 header: Qwen3.5).
 FUNC(tok_chat_prompt)
-    stp     x29, x30, [sp, #-32]!
+    stp     x29, x30, [sp, #-48]!
     mov     x29, sp
     stp     x19, x20, [sp, #16]
+    str     x21, [sp, #32]
     mov     x19, x3                     // out
     mov     x20, x2                     // think
-    mov     w9, #(TOK_IM_START & 0xFFFF)
-    movk    w9, #(TOK_IM_START >> 16), lsl #16
+    GM      x21
+    ldr     x9, [x21, #M_T_IMS]
     str     w9, [x19]
-    mov     w9, #TOK_USER
+    ldr     x9, [x21, #M_T_USER]
     str     w9, [x19, #4]
-    mov     w9, #TOK_NL
+    ldr     x9, [x21, #M_T_NL]
     str     w9, [x19, #8]
     add     x2, x19, #12
     bl      _tok_encode
     add     x9, x19, #12
     add     x9, x9, x0, lsl #2          // write pointer
     add     x10, x0, #3                 // count
-    mov     w11, #(TOK_IM_END & 0xFFFF)
-    movk    w11, #(TOK_IM_END >> 16), lsl #16
+.macro PUTID field
+    ldr     x11, [x21, #\field]
     str     w11, [x9], #4
-    mov     w11, #TOK_NL
-    str     w11, [x9], #4
-    mov     w11, #(TOK_IM_START & 0xFFFF)
-    movk    w11, #(TOK_IM_START >> 16), lsl #16
-    str     w11, [x9], #4
-    mov     w11, #(TOK_ASSISTANT & 0xFFFF)
-    movk    w11, #(TOK_ASSISTANT >> 16), lsl #16
-    str     w11, [x9], #4
-    mov     w11, #TOK_NL
-    str     w11, [x9], #4
-    add     x10, x10, #5
+    add     x10, x10, #1
+.endm
+    PUTID   M_T_IME
+    PUTID   M_T_NL
+    PUTID   M_T_IMS
+    PUTID   M_T_ASST
+    PUTID   M_T_NL
     cbnz    x20, 1f
-    mov     w11, #(TOK_THINK & 0xFFFF)
-    movk    w11, #(TOK_THINK >> 16), lsl #16
-    str     w11, [x9], #4
-    mov     w11, #TOK_NLNL
-    str     w11, [x9], #4
-    mov     w11, #(TOK_THINK_END & 0xFFFF)
-    movk    w11, #(TOK_THINK_END >> 16), lsl #16
-    str     w11, [x9], #4
-    mov     w11, #TOK_NLNL
-    str     w11, [x9], #4
-    add     x10, x10, #4
-1:  mov     x0, x10
+    PUTID   M_T_THINK
+    PUTID   M_T_NLNL
+    PUTID   M_T_THINKE
+    PUTID   M_T_NLNL
+    b       2f
+1:  ldr     x11, [x21, #M_ARCH35]
+    cbz     x11, 2f
+    PUTID   M_T_THINK
+    PUTID   M_T_NL
+2:  mov     x0, x10
+    ldr     x21, [sp, #32]
     ldp     x19, x20, [sp, #16]
-    ldp     x29, x30, [sp], #32
+    ldp     x29, x30, [sp], #48
     ret
 
 // --engine (ABI v1): the server sends the chat template already rendered, with
-// literal control-token spellings. Any spelling of ids 151643..151668
-// (<|endoftext|> .. </think>, from the model's own token table; longest match
+// literal control-token spellings. Any spelling of ids [M_T_EOT, M_SPEC_END)
+// (Qwen3: <|endoftext|> .. </think>; from the model's own token table; longest match
 // at a '<') becomes that id; the text between them is _tok_encode'd. out needs
 // room for len ids.
 FUNC(tok_encode_special)
@@ -164,8 +161,8 @@ FUNC(tok_encode_special)
     b.ne    6f
     mov     x25, #0                     // best length
     mov     x26, #0                     // best id
-    mov     x10, #(TOK_ENDOFTEXT & 0xFFFF)
-    movk    x10, #(TOK_ENDOFTEXT >> 16), lsl #16
+    GM      x10
+    ldr     x10, [x10, #M_T_EOT]
 2:  ldr     w11, [x27, x10, lsl #2]
     add     x12, x10, #1
     ldr     w12, [x27, x12, lsl #2]
@@ -188,10 +185,10 @@ FUNC(tok_encode_special)
     mov     x25, x12
     mov     x26, x10
 5:  add     x10, x10, #1
-    mov     x11, #(TOK_THINK_END & 0xFFFF)
-    movk    x11, #(TOK_THINK_END >> 16), lsl #16
+    GM      x11
+    ldr     x11, [x11, #M_SPEC_END]
     cmp     x10, x11
-    b.ls    2b
+    b.lo    2b
     cbz     x25, 6f
     add     x0, x19, x23                // flush the text before it
     sub     x1, x24, x23

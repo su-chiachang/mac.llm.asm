@@ -6,6 +6,8 @@
 //   _par_matmul(W, out, K, rows)   rows split evenly over n threads
 //   _par_attn(layer, pos)          query heads split evenly over n threads
 //   _par_bmatmul(W, out, K, rows)  batched prefill matmul, rows split evenly
+//   _par_dn()                      Qwen3.5 DeltaNet heads (M_LINH) split evenly
+//                                  (_dn_heads_range, forward35.S)
 //
 // Dispatch: the main thread writes the job, bumps tp_gen (store-release) and
 // runs share 0 itself; worker i (1..n-1) runs share i and adds 1 to tp_done.
@@ -22,6 +24,7 @@
 #define JOB_MATMUL  0
 #define JOB_ATTN    1
 #define JOB_BMM     2   // batched prefill matmul (_matmul_q8_0_batch_range)
+#define JOB_DN      3   // DeltaNet heads (_dn_heads_range)
 
 // tp_state fields (separate cache lines for the hot counters)
 #define T_N        0
@@ -104,6 +107,8 @@ Lshare:
     ldr     x9, [x19, #T_KIND]
     cmp     x9, #JOB_ATTN
     b.eq    2f
+    cmp     x9, #JOB_DN
+    b.eq    4f
     // matmul: rows [rows*i/n, rows*(i+1)/n)
     ldr     x9, [x19, #T_ROWS]
     mul     x4, x9, x21
@@ -142,6 +147,16 @@ Lshare:
     ldr     x0, [x19, #T_LAYER]
     ldr     x1, [x19, #T_POS]
     bl      _attn_range
+    b       9f
+    // DeltaNet: heads [H*i/n, H*(i+1)/n)
+4:  GM      x9
+    ldr     x9, [x9, #M_LINH]
+    mul     x0, x9, x21
+    udiv    x0, x0, x20
+    add     x10, x21, #1
+    mul     x1, x9, x10
+    udiv    x1, x1, x20
+    bl      _dn_heads_range
 9:  ldp     x21, x22, [sp, #32]
     ldp     x19, x20, [sp, #16]
     ldp     x29, x30, [sp], #48
@@ -250,6 +265,12 @@ FUNC(par_bmatmul)
     str     x1, [x9, #T_OUT]
     str     x2, [x9, #T_K]
     str     x3, [x9, #T_ROWS]
+    b       Lrun
+
+FUNC(par_dn)
+    ADDR    x9, tp_state
+    mov     x10, #JOB_DN
+    str     x10, [x9, #T_KIND]
     b       Lrun
 
 FUNC(par_attn)

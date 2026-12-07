@@ -14,6 +14,8 @@
 // v4 rules follow shared/transformer.asm model_init / model_check (x86).
 //                    | -7 a tensor or tokenizer table lies outside the file
 //                    | -8 GGUF that gguf.S does not convert (see there)
+// A version 3 file (Qwen3.5: hybrid Gated DeltaNet + gated attention) is
+// loaded by _model_load_v3 (model35.S) after the mapping.
 // A GGUF file (magic "GGUF") is first converted by _gguf_image into the
 // .asmbin v2 image that tests/gguf_to_asmbin.py writes; that image (an
 // anonymous mapping) then replaces the file mapping in M_MM / M_SIZE.
@@ -146,6 +148,9 @@ FUNC(model_load)
     cbnz    x0, Lload_oom
 1:
 
+    // ---- Qwen3 chat-template ids (v3 files override them) ----
+    mov     x0, x19
+    bl      _model_qwen3_ids
     // ---- header ----
     ldr     w9, [x22, #H_MAGIC]
     mov     w10, #0x5341                // "ASML"
@@ -153,7 +158,14 @@ FUNC(model_load)
     cmp     w9, w10
     b.ne    Lload_ever
     ldr     w9, [x22, #H_VERSION]
-    cmp     w9, #4
+    cmp     w9, #3
+    b.ne    3f
+    mov     x0, x22                     // v3: Qwen3.5 (model35.S)
+    mov     x1, x21
+    mov     x2, x27
+    bl      _model_load_v3
+    b       Lload_ret
+3:  cmp     w9, #4
     b.eq    2f                          // v4 (Q4): flags checked below
     sub     w10, w9, #1
     cmp     w10, #1
@@ -186,6 +198,7 @@ FUNC(model_load)
     str     x9, [x19, #M_HD]
     ldr     w9, [x22, #H_VOCAB]
     str     x9, [x19, #M_VOCAB]
+    str     x9, [x19, #M_NPICK]
     ldr     w9, [x22, #H_MAXSEQ]
     str     x9, [x19, #M_MAXSEQ]
     ldr     w9, [x22, #H_EPS]
@@ -584,6 +597,27 @@ FUNC(model_load)
     bl      _matmul_set_wq4
     mov     x0, #0
     b       Lload_ret
+
+// _model_qwen3_ids(g_m x0): Qwen3 special ids, sampling over the whole vocab
+// (M_NPICK is set from the header), not Qwen3.5.
+FUNC(model_qwen3_ids)
+.macro SETID field, val
+    mov     x9, #((\val) & 0xFFFF)
+    movk    x9, #((\val) >> 16), lsl #16
+    str     x9, [x0, #\field]
+.endm
+    SETID   M_T_EOT, TOK_ENDOFTEXT
+    SETID   M_T_IMS, TOK_IM_START
+    SETID   M_T_IME, TOK_IM_END
+    SETID   M_T_USER, TOK_USER
+    SETID   M_T_ASST, TOK_ASSISTANT
+    SETID   M_T_NL, TOK_NL
+    SETID   M_T_NLNL, TOK_NLNL
+    SETID   M_T_THINK, TOK_THINK
+    SETID   M_T_THINKE, TOK_THINK_END
+    SETID   M_SPEC_END, (TOK_THINK_END + 1)
+    str     xzr, [x0, #M_ARCH35]
+    ret
 
 Lload_eopen:
     mov     x0, #-1
